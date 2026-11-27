@@ -137,6 +137,17 @@ ev n1 n1 done; : > "$CURLS"; once; grep -qx 'Priority: default' "$CURLS" || fail
 grep -rq 'sekret-token' "$A/notify.log" && fail "token leaked into the log"
 pass "ntfy: topic URL, title, priority and bearer token are sent; the token is never logged"
 
+# --- agent-notify ntfy <url> -------------------------------------------------------------------
+printf '# keep me\nSTALL_MINUTES=30\nNTFY_URL=https://old.example/x\n' > "$T/conf"; : > "$CURLS"
+"$BIN" ntfy https://ntfy.example/new-topic >/dev/null
+[[ "$(grep -c '^NTFY_URL=' "$T/conf")" == 1 ]] && grep -qx 'NTFY_URL=https://ntfy.example/new-topic' "$T/conf" \
+  && grep -qx '# keep me' "$T/conf" && grep -qx 'STALL_MINUTES=30' "$T/conf" || fail "ntfy did not update the config cleanly: $(cat "$T/conf")"
+[[ "$(stat -c %a "$T/conf")" == 600 ]] || fail "config not private"
+grep -qx 'https://ntfy.example/new-topic' "$CURLS" && grep -qx 'Title: agent-notify test' "$CURLS" || fail "ntfy did not send a test"
+before="$(cat "$T/conf")"; "$BIN" ntfy 'not a url' 2>/dev/null && fail "bad ntfy url accepted"; [[ "$(cat "$T/conf")" == "$before" ]] || fail "bad url changed the config"
+rm -f "$T/conf"; "$BIN" ntfy https://ntfy.example/fresh >/dev/null; grep -qx 'NTFY_URL=https://ntfy.example/fresh' "$T/conf" || fail "ntfy with no config file"
+pass "agent-notify ntfy <url> saves the channel, keeps other settings, and sends a test"
+
 # --- config validation -------------------------------------------------------------------------
 for bad in 'NTFY_URL=ftp://x' 'NTFY_URL=https://a b' 'NOTIFY_CMD=relative/sink' "NOTIFY_CMD=$T/sink --flag" 'STALL_MINUTES=abc' 'EVIL=$(touch pwn)' 'NTFY_TOKEN_FILE=rel'; do
   echo "$bad" > "$T/conf"; "$BIN" once 2>/dev/null && fail "accepted config: $bad"

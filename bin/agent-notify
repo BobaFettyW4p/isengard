@@ -5,6 +5,7 @@
 #   agent-notify run     watch forever (systemd runs this)
 #   agent-notify once    one pass, then exit (cron, tests)
 #   agent-notify test    send a test notification through the configured channel
+#   agent-notify ntfy <url>   save NTFY_URL in the config (keeps other lines), then send a test
 #
 # It reads files the harness already writes and sends nothing anywhere until a channel is configured:
 #   ~/agents/state/<task>.d/events   sandbox agents' done / needs-you events (agent-writable)
@@ -204,9 +205,21 @@ cmd_test() {
   echo "sent through: ${NTFY_URL:+ntfy }${NOTIFY_CMD:+command }(log only if neither is configured: $LOGFILE)"
 }
 
+cmd_ntfy() {
+  local url="${1:-}" tmp
+  [[ "$url" =~ ^https?://[^[:space:]]+$ ]] || die "usage: agent-notify ntfy https://ntfy.sh/<your-topic>"
+  mkdir -p "$(dirname "$CONF")"
+  tmp="$(mktemp "$CONF.XXXXXX")"
+  { [[ -f "$CONF" && ! -L "$CONF" ]] && grep -v '^NTFY_URL=' "$CONF" || true; printf 'NTFY_URL=%s\n' "$url"; } > "$tmp"
+  chmod 600 "$tmp"; mv "$tmp" "$CONF"
+  echo "saved NTFY_URL to $CONF"
+  cmd_test
+}
+
 case "${1:-}" in
+  ntfy) shift; cmd_ntfy "$@" ;;
   run) cmd_run ;;
   once) pass ;;
   test) cmd_test ;;
-  *) die "usage: agent-notify run | once | test" ;;
+  *) die "usage: agent-notify run | once | test | ntfy <url>" ;;
 esac
