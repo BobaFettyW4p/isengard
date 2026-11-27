@@ -266,3 +266,28 @@ run on pull requests (or require approval for them in the repo's Actions setting
 Install on the host (outside any sandbox): `scripts/install-inbox.sh`. The sandboxed session needs write access to
 `~/agents/inbox/requests` only (Claude Code setting `sandbox.filesystem.allowWrite`). For a headless server, also
 `loginctl enable-linger $USER`, or the watcher stops at logout.
+
+## Notifications: knowing when to look
+
+`agent-notify` (a systemd user service, `scripts/install-notify.sh`) watches what the harness already writes and pings you
+so you do not have to poll `agent ls` from a phone:
+
+| Notification | When |
+|---|---|
+| `<task>: done` | a `done` event in `state/<task>.d/events` or `events.log` |
+| `<task>: needs you` (high priority) | a `needs-you` event, with the agent's message |
+| `<task> may be stuck` (high) | status `working` with no change for `STALL_MINUTES` (default 60). Covers the rough edge where an error fires no hook |
+| `PR opened: <task>` | an inbox `pr` request succeeded; the body is the PR URL |
+| `PR failed` / `PR refused` / `PR needs your review` (high) | the inbox `pr` outcomes that need you |
+| `Launch failed: <task>` | an inbox launch was rejected or failed (successful launches are silent) |
+
+Every notification is appended to `~/agents/notify.log`. Nothing is sent anywhere until `~/.config/agent-notify.conf`
+sets `NTFY_URL` (a topic URL on an ntfy server, optionally with `NTFY_TOKEN_FILE`) or `NOTIFY_CMD` (an absolute path to
+a script called as `script <title> <body> <kind>`). `agent-notify test` sends a test message through the channel.
+
+The first pass only records where each log ends, so old events are never replayed. Event files are written by agents, so
+their text is untrusted: the task name comes from the file name, the event word must be `done` or `needs-you`, text is
+reduced to printable ASCII and cut to 160 characters, duplicates within 30 s are dropped, and one pass sends at most 5
+notifications followed by one "N more" summary. With ntfy, the topic URL is the only secret: make it long and random,
+or use a self-hosted server with a token. Titles and bodies contain task names and short excerpts, so a public server
+sees those.

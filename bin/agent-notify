@@ -1,0 +1,212 @@
+#!/usr/bin/env bash
+# agent-notify: tells you when an agent needs you, finishes, looks stuck, or when an inbox PR
+# request succeeds or fails. Built for a phone: you start agents, put the phone down, and get a ping.
+#
+#   agent-notify run     watch forever (systemd runs this)
+#   agent-notify once    one pass, then exit (cron, tests)
+#   agent-notify test    send a test notification through the configured channel
+#
+# It reads files the harness already writes and sends nothing anywhere until a channel is configured:
+#   ~/agents/state/<task>.d/events   sandbox agents' done / needs-you events (agent-writable)
+#   ~/agents/events.log              host agents' events
+#   ~/agents/inbox/log               inbox outcomes: PR opened / failed / needs-manual-review, launches that failed
+#   ~/agents/state/<task>.d/status   "working <epoch>": no change for STALL_MINUTES means it may be stuck
+#
+# Config: ~/.config/agent-notify.conf (KEY=value lines, parsed with a regex, never sourced):
+#   NTFY_URL=https://ntfy.example/your-secret-topic    POST each notification there (ntfy protocol)
+#   NTFY_TOKEN_FILE=/path/to/file                      optional bearer token, read from a file
+#   NOTIFY_CMD=/absolute/path/to/script                called as: script <title> <body> <kind>
+#   STALL_MINUTES=60                                   "working" with no activity this long = stuck
+# Every notification is also appended to ~/agents/notify.log, configured or not.
+#
+# What goes out: the task name, a fixed event word, and for needs-you or a failure a short excerpt of
+# the agent's or tool's own text. That text is untrusted, so it is stripped to printable ASCII and cut
+# to 160 characters, and the task name comes from the file name, never from the line. Duplicates within
+# 30 s are dropped and one pass sends at most 5 notifications and then a single "N more" summary, so a
+# misbehaving agent cannot flood your phone.
+set -euo pipefail
+
+AGENTS_HOME="${AGENTS_HOME:-$HOME/agents}"
+STATE="$AGENTS_HOME/state"
+INBOX="$AGENTS_HOME/inbox"
+CONF="${AGENT_NOTIFY_CONF:-$HOME/.config/agent-notify.conf}"
+NSTATE="${AGENT_NOTIFY_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/agent-notify}"
+LOGFILE="${AGENT_NOTIFY_LOG:-$AGENTS_HOME/notify.log}"
+INTERVAL="${AGENT_NOTIFY_INTERVAL:-5}"
+MAX_PER_PASS=5
+DEDUP_SECS=30
+NAME_RE='^[a-z0-9][a-z0-9-]{0,39}$'
+
+die() { echo "agent-notify: $*" >&2; exit 1; }
+
+NTFY_URL="" NTFY_TOKEN_FILE="" NOTIFY_CMD="" STALL_MINUTES=60
+
+load_conf() {
+  NTFY_URL="" NTFY_TOKEN_FILE="" NOTIFY_CMD="" STALL_MINUTES=60
+  [[ -f "$CONF" && ! -L "$CONF" ]] || return 0
+  local line k v
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ -z "$line" || "$line" == \#* ]] && continue
+    [[ "$line" =~ ^(NTFY_URL|NTFY_TOKEN_FILE|NOTIFY_CMD|STALL_MINUTES)=(.*)$ ]] || die "bad line in $CONF: $line"
+    k="${BASH_REMATCH[1]}" v="${BASH_REMATCH[2]}"
+    case "$k" in
+      NTFY_URL) [[ "$v" =~ ^https?://[^[:space:]]+$ ]] || die "NTFY_URL must be an http(s) URL"; NTFY_URL="$v" ;;
+      NTFY_TOKEN_FILE) [[ "$v" == /* ]] || die "NTFY_TOKEN_FILE must be an absolute path"; NTFY_TOKEN_FILE="$v" ;;
+      NOTIFY_CMD) [[ "$v" == /* && ! "$v" =~ [[:space:]] ]] || die "NOTIFY_CMD must be an absolute path with no arguments"; NOTIFY_CMD="$v" ;;
+      STALL_MINUTES) [[ "$v" =~ ^[0-9]{1,5}$ ]] || die "STALL_MINUTES must be a number"; STALL_MINUTES="$v" ;;
+    esac
+  done < "$CONF"
+}
+
+clean() {  # clean <text> [max]: printable ASCII only, one line, cut to max characters
+  local t
+  t="$(printf '%s' "$1" | tr '\n\r\t' '   ' | tr -cd '[:print:]')"
+  printf '%s' "${t:0:${2:-160}}"
+}
+
+deliver() {  # deliver <kind> <title> <body>: the channel, then the log
+  local kind="$1" title body prio=default
+  title="$(clean "$2" 80)"; body="$(clean "$3")"
+  printf '%s %s | %s | %s\n' "$(date '+%F %T')" "$kind" "$title" "$body" >> "$LOGFILE"
+  [[ "$kind" == needs-you || "$kind" == stuck || "$kind" == pr-failed || "$kind" == pr-review ]] && prio=high
+  if [[ -n "$NOTIFY_CMD" ]]; then
+    [[ -x "$NOTIFY_CMD" ]] && { "$NOTIFY_CMD" "$title" "$body" "$kind" >/dev/null 2>&1 || echo "agent-notify: NOTIFY_CMD failed" >&2; }
+  fi
+  if [[ -n "$NTFY_URL" ]]; then
+    local auth=()
+    if [[ -n "$NTFY_TOKEN_FILE" && -f "$NTFY_TOKEN_FILE" ]]; then auth=(-H "Authorization: Bearer $(tr -d '[:space:]' < "$NTFY_TOKEN_FILE")"); fi
+    curl -fsS -m 10 "${auth[@]}" -H "Title: $title" -H "Priority: $prio" -H "Tags: $kind" \
+         --data-binary "$body" "$NTFY_URL" >/dev/null 2>&1 || echo "agent-notify: ntfy delivery failed" >&2
+  fi
+}
+
+SENT=0 DROPPED=0
+notify() {  # notify <kind> <task> <title> <body>: dedupe and rate-limit, then deliver
+  local kind="$1" task="$2" title="$3" body="$4" key last now
+  key="$NSTATE/last.$task.$kind"; now="$(date +%s)"
+  if [[ -f "$key" ]]; then
+    last="$(cat "$key" 2>/dev/null || echo 0)"
+    [[ "$last" =~ ^[0-9]+$ ]] || last=0
+    (( now - last < DEDUP_SECS )) && return 0
+  fi
+  echo "$now" > "$key"
+  if (( SENT >= MAX_PER_PASS )); then DROPPED=$((DROPPED + 1)); return 0; fi
+  SENT=$((SENT + 1))
+  deliver "$kind" "$title" "$body"
+}
+
+# New complete lines of a file since the last pass. Prints them; advances the saved offset past
+# complete lines only, so a half-written line is read next time. First-ever run baselines to EOF.
+new_lines() {  # new_lines <file> <offset-key>
+  local f="$1" okey="$NSTATE/off.$2" off size tmp n partial consumed
+  [[ -f "$f" && ! -L "$f" ]] || return 0
+  size="$(stat -c %s "$f")"
+  if [[ -f "$okey" ]]; then off="$(cat "$okey")"; [[ "$off" =~ ^[0-9]+$ ]] || off=0
+  elif [[ -e "$NSTATE/initialized" ]]; then off=0
+  else echo "$size" > "$okey"; return 0; fi
+  (( off > size )) && off=0
+  (( off == size )) && { echo "$off" > "$okey"; return 0; }
+  tmp="$(mktemp "$NSTATE/.chunk.XXXXXX")"
+  tail -c +"$((off + 1))" "$f" | head -c "$((size - off))" > "$tmp"
+  n="$(wc -c < "$tmp")"; consumed="$n"
+  if [[ "$(tail -c 1 "$tmp" | od -An -c | tr -d ' ')" != '\n' ]]; then
+    partial="$(tail -n 1 "$tmp" | wc -c)"; consumed=$((n - partial))
+  fi
+  (( consumed > 0 )) && head -c "$consumed" "$tmp"
+  echo "$((off + consumed))" > "$okey"
+  rm -f "$tmp"
+}
+
+handle_event_line() {  # handle_event_line <task> <line>: "<date> <time> <name> <event> [message]"
+  local task="$1" line="$2" ev msg
+  [[ "$line" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}[[:space:]]+[0-9:]+[[:space:]]+[^[:space:]]+[[:space:]]+(done|needs-you)([[:space:]]+(.*))?$ ]] || return 0
+  ev="${BASH_REMATCH[1]}" msg="${BASH_REMATCH[3]:-}"
+  case "$ev" in
+    done) notify done "$task" "$task: done" "The agent finished. Ask the launcher to review its diff." ;;
+    needs-you) notify needs-you "$task" "$task: needs you" "${msg:-waiting on a permission prompt or a question}" ;;
+  esac
+}
+
+handle_inbox_line() {  # "<date> <time> <name>[.pr.result|.diff.result] <status>: <detail>"
+  local line="$1" name status detail task url
+  [[ "$line" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}[[:space:]]+[0-9:]+[[:space:]]+([^[:space:]]+)[[:space:]]+([a-z-]+):[[:space:]]*(.*)$ ]] || return 0
+  name="${BASH_REMATCH[1]}" status="${BASH_REMATCH[2]}" detail="${BASH_REMATCH[3]}"
+  if [[ "$name" == *.pr.result ]]; then
+    task="${name%.pr.result}"; [[ "$task" =~ $NAME_RE ]] || return 0
+    case "$status" in
+      opened)
+        url="$(grep -m1 '^url=' "$INBOX/results/$task.pr.result" 2>/dev/null | cut -d= -f2- || true)"
+        notify pr-opened "$task" "PR opened: $task" "${url:-draft PR opened}" ;;
+      failed) notify pr-failed "$task" "PR failed: $task" "$detail" ;;
+      rejected) notify pr-failed "$task" "PR refused: $task" "$detail" ;;
+      needs-manual-review) notify pr-review "$task" "PR needs your review: $task" "$detail" ;;
+    esac
+  elif [[ "$name" == *.diff.result ]]; then
+    return 0
+  else
+    task="$name"; [[ "$task" =~ $NAME_RE ]] || return 0
+    case "$status" in
+      failed|rejected) notify launch-failed "$task" "Launch $status: $task" "$detail" ;;
+    esac
+  fi
+}
+
+check_stalls() {
+  local sf task word ts now limit
+  now="$(date +%s)"; limit=$((STALL_MINUTES * 60))
+  (( STALL_MINUTES > 0 )) || return 0
+  for sf in "$STATE"/*.d/status; do
+    [[ -f "$sf" && ! -L "$sf" ]] || continue
+    task="$(basename "$(dirname "$sf")" .d)"; [[ "$task" =~ $NAME_RE ]] || continue
+    word="" ts=""; IFS=' ' read -r word ts < "$sf" || true
+    [[ "$word" == working && "$ts" =~ ^[0-9]+$ ]] || continue
+    (( now - ts > limit )) || continue
+    # Once per stall: remember which status stamp we already reported.
+    [[ "$(cat "$NSTATE/stalled.$task" 2>/dev/null || true)" == "$ts" ]] && continue
+    echo "$ts" > "$NSTATE/stalled.$task"
+    notify stuck "$task" "$task may be stuck" "Still 'working' with no activity for $(( (now - ts) / 60 )) minutes. Try: agent peek $task"
+  done
+}
+
+pass() {
+  mkdir -p "$NSTATE"; touch "$LOGFILE"
+  SENT=0 DROPPED=0
+  load_conf
+  local d task line
+  for d in "$STATE"/*.d; do
+    [[ -d "$d" && ! -L "$d" ]] || continue
+    task="$(basename "$d" .d)"; [[ "$task" =~ $NAME_RE ]] || continue
+    while IFS= read -r line; do handle_event_line "$task" "$line"; done < <(new_lines "$d/events" "ev.$task")
+  done
+  while IFS= read -r line; do
+    if [[ "$line" =~ ^[0-9-]+[[:space:]]+[0-9:]+[[:space:]]+([a-z0-9][a-z0-9-]{0,39})[[:space:]]+(done|needs-you)([[:space:]]|$) ]]; then
+      handle_event_line "${BASH_REMATCH[1]}" "$line"
+    fi
+  done < <(new_lines "$AGENTS_HOME/events.log" "hostevents")
+  while IFS= read -r line; do handle_inbox_line "$line"; done < <(new_lines "$INBOX/log" "inboxlog")
+  check_stalls
+  if (( DROPPED > 0 )); then
+    deliver more "$DROPPED more agent events" "Too many at once. See: agent log, or $LOGFILE"
+  fi
+  touch "$NSTATE/initialized"
+}
+
+cmd_run() {
+  mkdir -p "$NSTATE"
+  exec 9> "$NSTATE/.lock"
+  flock -n 9 || die "already running"
+  while true; do pass || echo "agent-notify: pass failed" >&2; sleep "$INTERVAL"; done
+}
+
+cmd_test() {
+  mkdir -p "$NSTATE"; touch "$LOGFILE"; load_conf
+  deliver test "agent-notify test" "If you can read this on your phone, notifications work."
+  echo "sent through: ${NTFY_URL:+ntfy }${NOTIFY_CMD:+command }(log only if neither is configured: $LOGFILE)"
+}
+
+case "${1:-}" in
+  run) cmd_run ;;
+  once) pass ;;
+  test) cmd_test ;;
+  *) die "usage: agent-notify run | once | test" ;;
+esac
