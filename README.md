@@ -10,7 +10,7 @@ It is reached over Tailscale and runs Claude Code agents, each in its own git wo
 | Path | What it is |
 |---|---|
 | [`bin/agent`](bin/agent) | The agent manager (bash). One worktree + tmux session per agent. |
-| [`bin/agent-inbox`](bin/agent-inbox) | Lets a sandboxed Claude session request sandboxed agents through a request directory; a host-side watcher validates and launches them. |
+| [`bin/agent-inbox`](bin/agent-inbox) | Lets a sandboxed Claude session request sandboxed agents, read their diffs, and open draft PRs through a request directory; a host-side watcher validates each request and does the work. |
 | [`systemd/`](systemd), [`scripts/install-inbox.sh`](scripts/install-inbox.sh) | The watcher's user units and installer. |
 | [`sandbox/`](sandbox) | Image sources for sandboxed agents (Containerfile, in-container hook, baked Claude config). |
 | [`scripts/install-agent.sh`](scripts/install-agent.sh) | Installs `agent` to `~/.local/bin`, copies the sandbox sources, runs first-time setup. |

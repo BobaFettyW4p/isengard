@@ -150,7 +150,8 @@ identity it refuses to start rather than launching an agent that can't commit.
 - Only `refs/heads/agent/<name>` is imported. An agent that rewrites `main` inside its own clone changes nothing
   in the real repo (verified by `tests/sandbox.sh`).
 - `agent push` and `agent pr` run on the host with your `gh` login and push only the agent's branch.
-  GitHub credentials never enter the container, and a PR is always opened by you.
+  GitHub credentials never enter the container, and a PR is opened by you or, from a launcher session, through
+  the inbox's `pr` request (see Inbox).
 - `agent rm` pulls committed work into the host branch first, refuses if the clone has uncommitted changes
   (`--force` discards them), then removes the clone, container and state. The branch is kept.
 
@@ -226,7 +227,41 @@ What `run` accepts:
 - **Data, not code.** Requests are parsed with a regex, never sourced; symlinks, extra lines, blank or oversized
   prompts (over 32 KB) are rejected; the prompt reaches `agent new` as a file.
 - **The cap.** At `INBOX_MAX_ACTIVE` (default 4) working or needs-you agents, requests stay pending; the timer retries.
-- **Nothing outward-facing.** It only starts agents. `agent pr`, `rm`, `token` and `git push` stay with a person.
+- **Launches never reach GitHub.** `submit` only starts agents. Opening a PR is a separate, narrower request
+  (below). `rm`, `token` and `git push` stay with a person.
+
+### Reviewing and opening a PR from the inbox
+
+The launcher can also read an agent's work and, once it is satisfied or wants CI to be the judge, open a PR. This is
+what makes the whole loop drivable from a phone: start an agent, watch it, check its diff, open the PR, then follow
+the PR in the GitHub app.
+
+```
+agent-inbox diff <task>                           # ask the host for the agent's log, stat and patch
+agent-inbox diff-status <task> [--wait [secs]]    # read it (results/<task>.diff.result, patch capped at 200 KB)
+agent-inbox pr <task> <title-file> <body-file>    # ask the host to push the branch and open a DRAFT PR
+agent-inbox pr-status <task> [--wait [secs]]      # status=opened + url=..., or why not
+```
+
+These requests name only a task. The host takes the repo, branch and base from its own `state/<task>.env` (parsed,
+never sourced), and `run` refuses unless all of these hold:
+
+- the agent is a **sandbox** agent on its own `agent/<task>` branch, in a repo enabled for the inbox (`repos/<repo>.conf`);
+- for `pr`: the agent's status is **`done`**, the branch has **commits**, and **no PR was already opened** for the task;
+- for `pr`: the diff **does not touch CI or review config**: `.github/`, `.gitlab-ci*`, `.circleci/`, `.buildkite/`,
+  `azure-pipelines*`, `Jenkinsfile`, `CODEOWNERS`, `docs/CODEOWNERS`, `.gitmodules`. Deletions and renames count.
+  Those requests end as `status=needs-manual-review` and name the files. A branch that edits a workflow would run
+  agent-chosen code in CI with the repo's secrets, so a person looks at the diff and runs `agent pr` themselves;
+- the title is one line of at most 200 bytes and the body at most 20 KB. They are read from files and passed as
+  `--title=<text>` and `--body-file=<file>`; no shell sees them.
+
+The PR is always a **draft**, always the agent's own branch against the default branch, pushed with the host's `gh`
+login. GitHub credentials never reach a sandbox or the launcher. Mark the PR ready from the GitHub app when CI and
+the diff look right.
+
+Residual risk, accepted: **the branch's own code runs in CI**. Tests, build scripts and lockfiles are normal
+changes and are not blocked, and same-repo PRs get the repo's Actions secrets. Keep secrets out of the workflows that
+run on pull requests (or require approval for them in the repo's Actions settings) if the repo has any worth protecting.
 
 Install on the host (outside any sandbox): `scripts/install-inbox.sh`. The sandboxed session needs write access to
 `~/agents/inbox/requests` only (Claude Code setting `sandbox.filesystem.allowWrite`). For a headless server, also

@@ -4,6 +4,11 @@
 #
 #   agent-inbox submit <repo> <task> <prompt-file>   write a request (any session; atomic)
 #   agent-inbox status <task>                         show what happened to a request
+#   agent-inbox diff <task>                           ask the host to import the agent's branch and write
+#                                                     its log, stat and patch to results/<task>.diff.result
+#   agent-inbox pr <task> <title-file> <body-file>    ask the host to push the agent's branch and open a
+#                                                     DRAFT pull request (the host's gh login does it)
+#   agent-inbox diff-status|pr-status <task> [--wait [seconds]]
 #   agent-inbox run                                   process pending requests (host; systemd runs it)
 #
 # Everything in the request directory is untrusted input. `run` therefore:
@@ -13,6 +18,15 @@
 #   - never clones, never takes a path or URL, and only ever runs `agent new --sandbox`;
 #   - passes the prompt to `agent new --file`, never through a shell command line;
 #   - starts nothing beyond the active-agent cap.
+# `pr` and `diff` requests are held to the same standard. They name only a task; the host reads the
+# branch, repo and base from its own state/<task>.env (parsed, never sourced), and refuses unless:
+#   - the agent is a sandbox agent on a repo enabled for the inbox, on its own agent/<task> branch;
+#   - for `pr`: the agent is `done`, the branch has commits, and no PR was already opened for it;
+#   - for `pr`: the diff does not touch CI or review config (.github/, CODEOWNERS, ...). A branch
+#     that edits a workflow would run attacker-chosen code in CI with the repo's secrets, so that
+#     case stops with status=needs-manual-review and a human runs `agent pr <task>` after looking.
+# The PR is always a draft, always the agent's own branch against the default branch, with the
+# title and body taken from size-capped files (--title=, --body-file=; no shell is involved).
 set -euo pipefail
 
 AGENTS_HOME="${AGENTS_HOME:-$HOME/agents}"
@@ -26,6 +40,9 @@ MAX_ACTIVE="${INBOX_MAX_ACTIVE:-4}"
 # Set INBOX_WRAPPER="" to run it directly (tests, or a host without systemd --user).
 WRAPPER="${INBOX_WRAPPER-systemd-run --user --scope --quiet --}"
 MAX_PROMPT=32768
+MAX_TITLE=200
+MAX_BODY=20000
+MAX_DIFF=200000
 NAME_RE='^[a-z0-9][a-z0-9-]{0,39}$'
 REPO_RE='^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$'
 IMAGE_RE='^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$'
@@ -113,6 +130,210 @@ validate() {
   REPO_NAME="$repo"
 }
 
+# ---- pr and diff requests -------------------------------------------------------------------
+# Request files (all in requests/, claimed/ after pickup): <task>.prreq, <task>.pr.title,
+# <task>.pr.body, <task>.diffreq. None ends in .env, so the launch loop in cmd_run never sees them.
+# Results: results/<task>.pr.result and results/<task>.diff.result.
+
+wait_for_result() {  # wait_for_result <result-file> <seconds>
+  local f="$1" secs="$2" i
+  for (( i = 0; i < secs; i += 2 )); do [[ -f "$f" ]] && return 0; sleep 2; done
+  return 1
+}
+
+cmd_submit_diff() {
+  [[ $# -eq 1 && "$1" =~ $NAME_RE ]] || die "usage: agent-inbox diff <task>"
+  local task="$1" tmp
+  [[ -d "$REQ" ]] || die "no inbox at $REQ (run scripts/install-inbox.sh on the host)"
+  [[ ! -e "$REQ/$task.diffreq" ]] || die "a diff request for '$task' is already pending"
+  tmp="$(mktemp -d "$REQ/.tmp.XXXXXX")"
+  printf 'KIND=diff\n' > "$tmp/req"
+  mv "$tmp/req" "$REQ/$task.diffreq"
+  rmdir "$tmp"
+  echo "requested diff of '$task'; read it with: agent-inbox diff-status $task --wait"
+}
+
+cmd_submit_pr() {
+  [[ $# -eq 3 ]] || die "usage: agent-inbox pr <task> <title-file> <body-file>"
+  local task="$1" title="$2" body="$3" size tmp
+  [[ "$task" =~ $NAME_RE ]] || die "bad task name '$task'"
+  [[ -f "$title" && ! -L "$title" ]] || die "$title must be a regular file"
+  [[ -f "$body" && ! -L "$body" ]] || die "$body must be a regular file"
+  size="$(stat -c %s "$title")"
+  (( size > 0 && size <= MAX_TITLE )) || die "title must be 1 to $MAX_TITLE bytes (is $size)"
+  [[ "$(wc -l < "$title")" -le 1 ]] || die "title must be a single line"
+  size="$(stat -c %s "$body")"
+  (( size > 0 && size <= MAX_BODY )) || die "body must be 1 to $MAX_BODY bytes (is $size)"
+  [[ -d "$REQ" ]] || die "no inbox at $REQ (run scripts/install-inbox.sh on the host)"
+  [[ ! -e "$REQ/$task.prreq" ]] || die "a PR request for '$task' is already pending"
+  if grep -qx 'status=opened' "$RESULTS/$task.pr.result" 2>/dev/null; then
+    die "a PR was already opened for '$task': $(grep -m1 '^url=' "$RESULTS/$task.pr.result" || true)"
+  fi
+  tmp="$(mktemp -d "$REQ/.tmp.XXXXXX")"
+  cp "$title" "$tmp/title"; cp "$body" "$tmp/body"
+  printf 'KIND=pr\n' > "$tmp/req"
+  # The request file lands last; `run` only looks at *.prreq, so it never sees half a request.
+  mv "$tmp/title" "$REQ/$task.pr.title"
+  mv "$tmp/body" "$REQ/$task.pr.body"
+  mv "$tmp/req" "$REQ/$task.prreq"
+  rmdir "$tmp"
+  echo "requested a draft PR for '$task'; check with: agent-inbox pr-status $task --wait"
+}
+
+cmd_kind_status() {  # cmd_kind_status <pr|diff> <task> [--wait [seconds]]
+  local kind="$1" task="${2:-}" wait=0
+  [[ "$task" =~ $NAME_RE ]] || die "usage: agent-inbox $kind-status <task> [--wait [seconds]]"
+  shift 2
+  if [[ "${1:-}" == --wait ]]; then wait="${2:-120}"; [[ "$wait" =~ ^[0-9]+$ ]] || die "bad wait '$wait'"; fi
+  local res="$RESULTS/$task.$kind.result"
+  # A pending request wins over an older result (a retry), so a stale answer is never returned.
+  if (( wait > 0 )); then
+    local i
+    for (( i = 0; i < wait; i += 2 )); do
+      [[ ! -e "$REQ/$task.${kind}req" && -f "$res" ]] && break
+      sleep 2
+    done
+  fi
+  if [[ -e "$REQ/$task.${kind}req" ]]; then echo "status=pending (the host has not picked it up yet)"
+  elif [[ -f "$res" ]]; then cat "$res"
+  elif [[ -e "$CLAIMED/$task.${kind}req" ]]; then echo "status=processing"
+  else echo "status=unknown"; fi
+}
+
+# Writes <path> atomically: status, time, detail, then an optional body after a blank line.
+write_to() {  # write_to <path> <status> <detail> [body-file] [extra-line]
+  local path="$1" status="$2" detail="$3" bodyf="${4:-}" extra="${5:-}" tmp
+  tmp="$(mktemp "$RESULTS/.result.XXXXXX")"
+  { printf 'status=%s\ntime=%s\n' "$status" "$(date '+%F %T')"
+    [[ -n "$extra" ]] && printf '%s\n' "$extra"
+    printf 'detail=%s\n' "$detail"
+    if [[ -n "$bodyf" ]]; then printf '\n'; cat "$bodyf"; fi
+  } > "$tmp"
+  mv "$tmp" "$path"
+  log "$(basename "$path") $status: ${detail%%$'\n'*}"
+}
+
+# Reads MODE, REPO, BRANCH and BASE_SHA from state/<task>.env without sourcing it, then checks
+# that they describe an inbox-enabled sandbox agent on its own branch. Sets ST_* on success;
+# on failure sets REASON and returns 1.
+read_state() {
+  local task="$1" f="$AGENTS_HOME/state/$1.env" line k name conf
+  ST_MODE="" ST_REPO="" ST_BRANCH="" ST_BASE_SHA="" ST_NAME=""
+  [[ -f "$f" && ! -L "$f" ]] || { REASON="no such agent '$task'"; return 1; }
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ "$line" =~ ^(MODE|REPO|BRANCH|BASE_SHA)=([A-Za-z0-9_./-]+)$ ]] || continue
+    k="${BASH_REMATCH[1]}"
+    case "$k" in
+      MODE) ST_MODE="${BASH_REMATCH[2]}" ;;
+      REPO) ST_REPO="${BASH_REMATCH[2]}" ;;
+      BRANCH) ST_BRANCH="${BASH_REMATCH[2]}" ;;
+      BASE_SHA) ST_BASE_SHA="${BASH_REMATCH[2]}" ;;
+    esac
+  done < "$f"
+  [[ "$ST_MODE" == sandbox ]] || { REASON="'$task' is not a sandbox agent"; return 1; }
+  [[ "$ST_BRANCH" == "agent/$task" ]] || { REASON="'$task' is not on its own branch agent/$task"; return 1; }
+  [[ "$ST_BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || { REASON="state for '$task' has no valid BASE_SHA"; return 1; }
+  [[ "$ST_REPO" == "$AGENTS_HOME/repos/"* ]] || { REASON="repo of '$task' is not under $AGENTS_HOME/repos"; return 1; }
+  name="${ST_REPO#"$AGENTS_HOME"/repos/}"
+  [[ "$name" =~ $REPO_RE ]] || { REASON="bad repo name in state for '$task'"; return 1; }
+  conf="$AGENTS_HOME/repos/$name.conf"
+  [[ -f "$conf" && ! -L "$conf" ]] || { REASON="repo '$name' is not enabled for the inbox (no repos/$name.conf)"; return 1; }
+  [[ -d "$ST_REPO/.git" ]] || { REASON="repo '$name' has no base clone"; return 1; }
+  ST_NAME="$name"
+}
+
+agent_status() { "$AGENT" ls 2>/dev/null | awk -v n="$1" 'NR > 1 && $1 == n { print $3; exit }'; }
+
+# Paths whose change must be reviewed by a person before CI sees the branch.
+PROTECTED_PATH_RE='^(\.github/|\.gitlab-ci|\.circleci/|\.buildkite/|\.azure-pipelines|azure-pipelines|Jenkinsfile|CODEOWNERS$|docs/CODEOWNERS$|\.gitmodules$)'
+
+# Lists changed paths between the agent's base and branch (renames shown as delete + add),
+# NUL-separated, from the host's own copy of the imported branch.
+changed_paths() { git -C "$ST_REPO" -c core.quotepath=off diff --no-renames --name-only -z "$ST_BASE_SHA" "$ST_BRANCH"; }
+
+handle_diff() {
+  local task="$1" tmp out="$RESULTS/$task.diff.result" rc=0
+  tmp="$(mktemp "$RESULTS/.diff.XXXXXX")"
+  rm -f "$out"
+  if ! read_state "$task"; then write_to "$out" rejected "$REASON"; rm -f "$tmp"; return; fi
+  timeout 120 "$AGENT" diff "$task" > "$tmp" 2>&1 || rc=$?
+  if [[ "$(git -C "$ST_REPO" rev-list --count "$ST_BASE_SHA..refs/heads/$ST_BRANCH" 2>/dev/null || echo 0)" == 0 ]]; then
+    write_to "$out" failed "no commits on $ST_BRANCH yet (agent diff exited $rc): $(tail -c 500 "$tmp")"
+    rm -f "$tmp"; return
+  fi
+  {
+    printf '\n== patch (%s..%s), capped at %s bytes\n' "${ST_BASE_SHA:0:12}" "$ST_BRANCH" "$MAX_DIFF"
+    git -C "$ST_REPO" -c core.quotepath=off diff --no-ext-diff --no-textconv --no-color \
+      "$ST_BASE_SHA" "$ST_BRANCH" | head -c "$MAX_DIFF"
+  } >> "$tmp"
+  write_to "$out" ok "agent diff of $task" "$tmp"
+  rm -f "$tmp"
+}
+
+handle_pr() {
+  local task="$1" out="$RESULTS/$task.pr.result" title body status rc=0 log_out url bad p
+  title="$CLAIMED/$task.pr.title"; body="$CLAIMED/$task.pr.body"
+  rm -f "$out"
+  read_state "$task" || { write_to "$out" rejected "$REASON"; return; }
+  [[ -f "$title" && ! -L "$title" && -f "$body" && ! -L "$body" ]] \
+    || { write_to "$out" rejected "title or body is missing or not a regular file"; return; }
+  (( $(stat -c %s "$title") > 0 && $(stat -c %s "$title") <= MAX_TITLE )) \
+    || { write_to "$out" rejected "title must be 1 to $MAX_TITLE bytes"; return; }
+  [[ "$(wc -l < "$title")" -le 1 ]] || { write_to "$out" rejected "title must be a single line"; return; }
+  (( $(stat -c %s "$body") > 0 && $(stat -c %s "$body") <= MAX_BODY )) \
+    || { write_to "$out" rejected "body must be 1 to $MAX_BODY bytes"; return; }
+  status="$(agent_status "$task")"
+  [[ "$status" == done ]] \
+    || { write_to "$out" rejected "agent '$task' is '${status:-unknown}', not done; wait for it to finish (or ask it to)"; return; }
+  # Import the branch (a git bundle, fsck'd), then inspect it from the host's own repo.
+  log_out="$(timeout 300 "$AGENT" diff "$task" 2>&1)" || true
+  if [[ "$(git -C "$ST_REPO" rev-list --count "$ST_BASE_SHA..refs/heads/$ST_BRANCH" 2>/dev/null || echo 0)" == 0 ]]; then
+    write_to "$out" rejected "no commits on $ST_BRANCH: nothing to open a PR for. $(printf '%s' "$log_out" | tail -c 400)"
+    return
+  fi
+  bad=""
+  while IFS= read -r -d '' p; do
+    if [[ "$p" =~ $PROTECTED_PATH_RE ]]; then bad+="$p "; fi
+  done < <(changed_paths)
+  if [[ -n "$bad" ]]; then
+    write_to "$out" needs-manual-review "the branch changes CI or review config (${bad% }). A workflow edit would run in CI with the repo's secrets, so review the diff, then run on the host: agent pr $task --draft --title=... --body-file=..."
+    return
+  fi
+  rc=0
+  log_out="$(timeout 300 "$AGENT" pr "$task" --draft --title="$(cat "$title")" --body-file="$body" 2>&1)" || rc=$?
+  url="$(printf '%s\n' "$log_out" | grep -Eo 'https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[0-9]+' | tail -n 1 || true)"
+  if (( rc == 0 )) && [[ -n "$url" ]]; then
+    write_to "$out" opened "draft PR opened" "" "url=$url"
+  else
+    write_to "$out" failed "agent pr exited $rc: $(printf '%s' "$log_out" | tail -c 1500)"
+  fi
+}
+
+cmd_run_extra() {  # pr and diff requests; called by cmd_run after the launch loop
+  local f task kind p
+  for kind in diff pr; do
+    for f in "$REQ"/*."${kind}req"; do
+      task="$(basename "$f" ".${kind}req")"
+      if [[ ! "$task" =~ $NAME_RE ]]; then
+        log "dropped $kind request with invalid name"
+        rm -f -- "$f" "$REQ/$task.pr.title" "$REQ/$task.pr.body"
+        continue
+      fi
+      # Claim first, as with launches: afterwards the sandboxed writer can no longer touch the files.
+      mv -- "$f" "$CLAIMED/$task.${kind}req"
+      rm -f -- "$RESULTS/$task.$kind.result"
+      if [[ "$kind" == pr ]]; then
+        for p in title body; do
+          if [[ -e "$REQ/$task.pr.$p" || -L "$REQ/$task.pr.$p" ]]; then mv -- "$REQ/$task.pr.$p" "$CLAIMED/$task.pr.$p"
+          else rm -f -- "$CLAIMED/$task.pr.$p"; fi
+        done
+      fi
+      REASON=""
+      if [[ "$kind" == pr ]]; then handle_pr "$task"; else handle_diff "$task"; fi
+    done
+  done
+}
+
 cmd_run() {
   [[ -d "$REQ" ]] || die "no inbox at $REQ (run scripts/install-inbox.sh)"
   mkdir -p "$CLAIMED" "$RESULTS"
@@ -149,11 +370,16 @@ cmd_run() {
       write_result "$task" failed "agent new exited $rc: $(printf '%s' "$out" | tail -c 1500)"
     fi
   done
+  cmd_run_extra
 }
 
 case "${1:-}" in
   submit) shift; cmd_submit "$@" ;;
   status) shift; cmd_status "$@" ;;
+  diff) shift; cmd_submit_diff "$@" ;;
+  pr) shift; cmd_submit_pr "$@" ;;
+  diff-status) shift; cmd_kind_status diff "$@" ;;
+  pr-status) shift; cmd_kind_status pr "$@" ;;
   run) shift; cmd_run ;;
-  *) die "usage: agent-inbox submit <repo> <task> <prompt-file> | status <task> | run" ;;
+  *) die "usage: agent-inbox submit <repo> <task> <prompt-file> | status <task> | diff <task> | pr <task> <title-file> <body-file> | diff-status|pr-status <task> [--wait] | run" ;;
 esac
