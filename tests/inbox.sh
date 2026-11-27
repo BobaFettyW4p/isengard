@@ -226,6 +226,16 @@ sed -i 's/^p-retry prrepo\[sb\] working/p-retry prrepo[sb] done/' "$T/statuses"
 "$BIN" pr p-retry "$T1" "$B1" >/dev/null; "$BIN" run; expect_pr p-retry opened
 pass "pr records failures, and a retry replaces the old result"
 
+# a finished agent whose tmux session is gone is still done (state/<task>.d/status says so)
+mkagent p-gone gone src/n.py; mkdir -p "$A/state/p-gone.d"
+echo "working 1" > "$A/state/p-gone.d/status"; "$BIN" pr p-gone "$T1" "$B1" >/dev/null; "$BIN" run
+expect_pr p-gone rejected
+echo "done 1" > "$A/state/p-gone.d/status"; "$BIN" pr p-gone "$T1" "$B1" >/dev/null; "$BIN" run
+expect_pr p-gone opened
+mkagent p-gone2 gone src/o.py; mkdir -p "$A/state/p-gone2.d"; ln -s "$T/secret" "$A/state/p-gone2.d/status"
+"$BIN" pr p-gone2 "$T1" "$B1" >/dev/null; "$BIN" run; expect_pr p-gone2 rejected
+pass "pr treats a gone agent as done only when its own status file says done"
+
 # diff
 mkagent d-ok working src/k.py
 "$BIN" diff d-ok >/dev/null; [[ "$("$BIN" diff-status d-ok)" == status=pending* ]] || fail "diff-status pending"

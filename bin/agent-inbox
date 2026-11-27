@@ -242,7 +242,19 @@ read_state() {
   ST_NAME="$name"
 }
 
-agent_status() { "$AGENT" ls 2>/dev/null | awk -v n="$1" 'NR > 1 && $1 == n { print $3; exit }'; }
+# Status as `agent ls` reports it. Once an agent's tmux session is reaped `ls` says "gone", which
+# hides that it finished; then fall back to the status file its own hook wrote (state/<task>.d/status).
+# That file is agent-writable, so it only ever upgrades "gone" to "done", and "done" is not a
+# security boundary: the PR checks are about the diff, not about trusting the agent's word.
+agent_status() {
+  local s sf="$AGENTS_HOME/state/$1.d/status" word=""
+  s="$("$AGENT" ls 2>/dev/null | awk -v n="$1" 'NR > 1 && $1 == n { print $3; exit }')"
+  if [[ "$s" == gone && -f "$sf" && ! -L "$sf" ]]; then
+    IFS=' ' read -r word _ < "$sf" || true
+    [[ "$word" == done ]] && s=done
+  fi
+  printf '%s\n' "$s"
+}
 
 # Paths whose change must be reviewed by a person before CI sees the branch.
 PROTECTED_PATH_RE='^(\.github/|\.gitlab-ci|\.circleci/|\.buildkite/|\.azure-pipelines|azure-pipelines|Jenkinsfile|CODEOWNERS$|docs/CODEOWNERS$|\.gitmodules$)'
