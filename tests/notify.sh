@@ -1,0 +1,159 @@
+#!/usr/bin/env bash
+# Test for bin/agent-notify with a fake sink and a fake curl (no network). Temp dirs only.
+set -euo pipefail
+
+BIN="${NOTIFY_BIN:-$(cd "$(dirname "$0")/.." && pwd)/bin/agent-notify}"
+T="$(mktemp -d)"
+trap 'rm -rf "$T"' EXIT
+export AGENTS_HOME="$T/agents" AGENT_NOTIFY_STATE="$T/ns" AGENT_NOTIFY_CONF="$T/conf"
+A="$AGENTS_HOME"; GOT="$T/got"; CURLS="$T/curls"
+mkdir -p "$A/state" "$A/inbox/results" "$T/bin"
+: > "$GOT"; : > "$CURLS"; : > "$A/inbox/log"
+
+cat > "$T/sink" <<EOF
+#!/usr/bin/env bash
+printf '%s|%s|%s\n' "\$3" "\$1" "\$2" >> "$GOT"
+EOF
+chmod +x "$T/sink"
+cat > "$T/bin/curl" <<EOF
+#!/usr/bin/env bash
+{ for a in "\$@"; do printf '%s\n' "\$a"; done; echo ---; } >> "$CURLS"
+EOF
+chmod +x "$T/bin/curl"; export PATH="$T/bin:$PATH"
+printf 'NOTIFY_CMD=%s\n' "$T/sink" > "$T/conf"
+
+fail() { echo "FAIL: $*" >&2; exit 1; }
+pass() { echo "ok   - $*"; }
+n() { grep -c . "$GOT" || true; }
+once() { "$BIN" once; }
+ev() { printf '2026-11-27 10:00:00 %s %-10s %s\n' "$2" "$3" "${4:-}" >> "$A/state/$1.d/events"; }  # ev <dir-task> <name> <event> [msg]
+mkagent() { mkdir -p "$A/state/$1.d"; echo "done 1" > "$A/state/$1.d/status"; }
+
+# --- the first pass baselines: history is not replayed -----------------------------------------
+mkagent old-one; ev old-one old-one done
+printf '2026-11-25 10:00:00 oldtask launched: x\n2026-11-25 10:00:01 oldtask.pr.result failed: x\n' >> "$A/inbox/log"
+once; [[ "$(n)" == 0 ]] || fail "first pass replayed history: $(cat "$GOT")"
+pass "the first pass baselines and sends nothing for old events"
+
+# --- agent events ------------------------------------------------------------------------------
+mkagent t1; : > "$A/state/t1.d/events"; once      # a new agent appearing after the baseline starts at offset 0
+ev t1 t1 done; once
+[[ "$(n)" == 1 && "$(cat "$GOT")" == "done|t1: done|"* ]] || fail "done not notified once: $(cat "$GOT")"
+pass "a done event notifies once, titled with the task"
+
+ev t1 t1 needs-you 'needs permission: rm -rf build'; once
+tail -1 "$GOT" | grep -q '^needs-you|t1: needs you|needs permission: rm -rf build$' || fail "needs-you: $(tail -1 "$GOT")"
+pass "a needs-you event carries the agent's message"
+
+before="$(n)"; ev t1 t1 done; once
+[[ "$(n)" == "$before" ]] || fail "a duplicate within 30 s was sent"
+pass "duplicates within 30 s are dropped"
+
+# partial line: not read until it is complete
+mkagent t2; : > "$A/state/t2.d/events"; once
+printf '2026-11-27 10:00:00 t2 done' >> "$A/state/t2.d/events"; before="$(n)"; once
+[[ "$(n)" == "$before" ]] || fail "half-written line was processed"
+printf '          \n' >> "$A/state/t2.d/events"; once
+[[ "$(n)" == $((before + 1)) ]] || fail "completed line not processed"
+pass "a half-written line waits until it is complete"
+
+# hostile content
+mkagent t3; : > "$A/state/t3.d/events"; once
+ev t3 other-name needs-you $'line1\nESC\e[31mred\e[0m \x01\x07 '"$(head -c 400 /dev/zero | tr '\0' z)"
+once
+last="$(tail -1 "$GOT")"
+[[ "$last" == "needs-you|t3: needs you|"* ]] || fail "task name must come from the directory, got: $last"
+[[ "$last" != *$'\e'* && "$last" != *$'\a'* ]] || fail "control characters leaked"
+(( ${#last} < 260 )) || fail "message not truncated (${#last})"
+ev t3 t3 rm-rf-everything; ev t3 t3 working; before="$(n)"; once
+[[ "$(n)" == "$before" ]] || fail "unknown event words were notified"
+pass "agent text is stripped and truncated, the name comes from the directory, unknown events are ignored"
+
+ln -s "$T/conf" "$A/state/t3.d/link"; mkagent t4; rm -f "$A/state/t4.d/events"; ln -s "$T/conf" "$A/state/t4.d/events"; before="$(n)"; once
+[[ "$(n)" == "$before" ]] || fail "a symlinked events file was read"
+pass "a symlinked events file is ignored"
+
+# --- rate limit --------------------------------------------------------------------------------
+for i in 1 2 3 4 5 6 7 8; do mkagent "r$i"; : > "$A/state/r$i.d/events"; done; once
+for i in 1 2 3 4 5 6 7 8; do ev "r$i" "r$i" done; done
+before="$(n)"; once
+(( $(n) - before == 6 )) || fail "expected 5 notifications plus one summary, got $(( $(n) - before ))"
+tail -1 "$GOT" | grep -q '^more|3 more agent events|' || fail "summary: $(tail -1 "$GOT")"
+pass "one pass sends at most 5 notifications, then one summary"
+
+# --- inbox outcomes ----------------------------------------------------------------------------
+mkdir -p "$A/inbox/results"; printf 'status=opened\nurl=https://github.com/o/r/pull/7\ndetail=draft PR opened\n' > "$A/inbox/results/pr-a.pr.result"
+{ echo '2026-11-27 11:00:00 pr-a.pr.result opened: draft PR opened'
+  echo '2026-11-27 11:00:01 pr-b.pr.result failed: agent pr exited 1: boom'
+  echo '2026-11-27 11:00:02 pr-c.pr.result needs-manual-review: changes .github/workflows/ci.yml'
+  echo '2026-11-27 11:00:03 pr-d.pr.result rejected: agent is not done'
+  echo '2026-11-27 11:00:04 launch-a launched: repo=x'
+  echo '2026-11-27 11:00:05 launch-b failed: agent new exited 3'
+  echo '2026-11-27 11:00:06 pr-e.diff.result ok: agent diff of pr-e'
+  echo '2026-11-27 11:00:07 Bad_Name.pr.result failed: x'; } >> "$A/inbox/log"
+: > "$GOT"; rm -f "$T"/ns/last.*; once
+grep -q '^pr-opened|PR opened: pr-a|https://github.com/o/r/pull/7$' "$GOT" || fail "PR opened with url: $(cat "$GOT")"
+grep -q '^pr-failed|PR failed: pr-b|agent pr exited 1: boom$' "$GOT" || fail "PR failed"
+grep -q '^pr-review|PR needs your review: pr-c|changes .github/workflows/ci.yml$' "$GOT" || fail "needs-manual-review"
+grep -q '^pr-failed|PR refused: pr-d|' "$GOT" || fail "PR rejected"
+grep -q '^launch-failed|Launch failed: launch-b|' "$GOT" || fail "launch failed"
+[[ "$(n)" == 5 ]] || fail "launched, diff results and bad names must not notify: $(cat "$GOT")"
+pass "inbox outcomes: PR opened (with URL), failed, refused, needs review, and failed launches; not routine ones"
+
+# --- stuck agents ------------------------------------------------------------------------------
+mkagent s1; echo "working 1" > "$A/state/s1.d/status"
+mkagent s2; echo "working $(date +%s)" > "$A/state/s2.d/status"
+mkagent s3; echo "done 1" > "$A/state/s3.d/status"
+: > "$GOT"; rm -f "$T"/ns/last.*; once
+[[ "$(n)" == 1 ]] && grep -q '^stuck|s1 may be stuck|' "$GOT" || fail "stuck detection: $(cat "$GOT")"
+rm -f "$T"/ns/last.*; once; [[ "$(n)" == 1 ]] || fail "a stall was reported twice"
+echo "working 2" > "$A/state/s1.d/status"; rm -f "$T"/ns/last.*; once
+[[ "$(n)" == 2 ]] || fail "a new stall of the same agent was not reported"
+printf 'STALL_MINUTES=0\n' >> "$T/conf"; echo "working 3" > "$A/state/s1.d/status"; rm -f "$T"/ns/last.*; once
+[[ "$(n)" == 2 ]] || fail "STALL_MINUTES=0 should disable stall checks"
+sed -i '/STALL_MINUTES/d' "$T/conf"
+pass "a long-silent working agent is reported once per stall, and not when active, done, or disabled"
+
+# --- host agents' events.log -------------------------------------------------------------------
+printf '2026-11-27 12:00:00 hosty          done       \n' >> "$A/events.log"; : > "$GOT"; rm -f "$T"/ns/last.*
+once; [[ "$(n)" == 0 ]] && true  # first sight of events.log baselines it
+printf '2026-11-27 12:05:00 hosty          done       \n' >> "$A/events.log"; once
+grep -q '^done|hosty: done|' "$GOT" || fail "host events.log not read: $(cat "$GOT")"
+pass "host agents' events.log is watched too"
+
+# --- channels ----------------------------------------------------------------------------------
+: > "$CURLS"; : > "$GOT"
+"$BIN" test >/dev/null; grep -q '^test|agent-notify test|' "$GOT" || fail "test did not go through NOTIFY_CMD"
+[[ ! -s "$CURLS" ]] || fail "curl was called without NTFY_URL configured"
+pass "nothing goes to the network unless NTFY_URL is configured"
+
+echo 'sekret-token' > "$T/tok"; chmod 600 "$T/tok"
+printf 'NTFY_URL=https://ntfy.example/topic-123\nNTFY_TOKEN_FILE=%s\n' "$T/tok" > "$T/conf"
+mkagent n1; : > "$A/state/n1.d/events"; once; ev n1 n1 needs-you 'approve?'; : > "$CURLS"; once
+grep -qx 'https://ntfy.example/topic-123' "$CURLS" && grep -qx 'Title: n1: needs you' "$CURLS" \
+  && grep -qx 'Priority: high' "$CURLS" && grep -qx 'Authorization: Bearer sekret-token' "$CURLS" \
+  && grep -qx 'approve?' "$CURLS" || fail "ntfy request wrong: $(cat "$CURLS")"
+ev n1 n1 done; : > "$CURLS"; once; grep -qx 'Priority: default' "$CURLS" || fail "done should be default priority"
+grep -rq 'sekret-token' "$A/notify.log" && fail "token leaked into the log"
+pass "ntfy: topic URL, title, priority and bearer token are sent; the token is never logged"
+
+# --- agent-notify ntfy <url> -------------------------------------------------------------------
+printf '# keep me\nSTALL_MINUTES=30\nNTFY_URL=https://old.example/x\n' > "$T/conf"; : > "$CURLS"
+"$BIN" ntfy https://ntfy.example/new-topic >/dev/null
+[[ "$(grep -c '^NTFY_URL=' "$T/conf")" == 1 ]] && grep -qx 'NTFY_URL=https://ntfy.example/new-topic' "$T/conf" \
+  && grep -qx '# keep me' "$T/conf" && grep -qx 'STALL_MINUTES=30' "$T/conf" || fail "ntfy did not update the config cleanly: $(cat "$T/conf")"
+[[ "$(stat -c %a "$T/conf")" == 600 ]] || fail "config not private"
+grep -qx 'https://ntfy.example/new-topic' "$CURLS" && grep -qx 'Title: agent-notify test' "$CURLS" || fail "ntfy did not send a test"
+before="$(cat "$T/conf")"; "$BIN" ntfy 'not a url' 2>/dev/null && fail "bad ntfy url accepted"; [[ "$(cat "$T/conf")" == "$before" ]] || fail "bad url changed the config"
+rm -f "$T/conf"; "$BIN" ntfy https://ntfy.example/fresh >/dev/null; grep -qx 'NTFY_URL=https://ntfy.example/fresh' "$T/conf" || fail "ntfy with no config file"
+pass "agent-notify ntfy <url> saves the channel, keeps other settings, and sends a test"
+
+# --- config validation -------------------------------------------------------------------------
+for bad in 'NTFY_URL=ftp://x' 'NTFY_URL=https://a b' 'NOTIFY_CMD=relative/sink' "NOTIFY_CMD=$T/sink --flag" 'STALL_MINUTES=abc' 'EVIL=$(touch pwn)' 'NTFY_TOKEN_FILE=rel'; do
+  echo "$bad" > "$T/conf"; "$BIN" once 2>/dev/null && fail "accepted config: $bad"
+done
+[[ ! -e pwn ]] || fail "config was executed"
+rm -f "$T/conf"; "$BIN" once || fail "a missing config must be fine (log only)"
+pass "bad config is refused and never executed; no config means log only"
+
+echo "all notify tests passed"

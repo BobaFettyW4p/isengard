@@ -150,7 +150,8 @@ identity it refuses to start rather than launching an agent that can't commit.
 - Only `refs/heads/agent/<name>` is imported. An agent that rewrites `main` inside its own clone changes nothing
   in the real repo (verified by `tests/sandbox.sh`).
 - `agent push` and `agent pr` run on the host with your `gh` login and push only the agent's branch.
-  GitHub credentials never enter the container, and a PR is always opened by you.
+  GitHub credentials never enter the container, and a PR is opened by you or, from a launcher session, through
+  the inbox's `pr` request (see Inbox).
 - `agent rm` pulls committed work into the host branch first, refuses if the clone has uncommitted changes
   (`--force` discards them), then removes the clone, container and state. The branch is kept.
 
@@ -198,3 +199,95 @@ push (to a local bare origin) and teardown. It needs the image built.
 `tests/lifecycle.sh` drives a fake agent through working, needs-you and done in a temp `AGENTS_HOME`, and checks the
 worktree, branch, allowlist, statuses, idle-reminder handling, event log, `peek`, and `rm` (dirty refusal and `--force`).
 It makes no API calls and does not touch `~/agents` or `~/.claude`.
+
+## Inbox: starting agents from a sandboxed Claude session
+
+A Claude session under a strict sandbox cannot run podman or keep a tmux session alive, and should not be given
+the means to: it reads untrusted content. `agent-inbox` is a narrow channel instead of a hole in the sandbox.
+
+```
+agent-inbox submit <repo> <task> <prompt-file>   # the sandboxed session; writes a request
+agent-inbox status <task>                        # the sandboxed session; reads the outcome
+agent-inbox run                                  # the host; systemd path + timer units run it
+```
+
+A request is two files in `~/agents/inbox/requests/`: `<task>.prompt` and `<task>.env` (one line, `REPO=<name>`).
+`submit` writes them atomically. `run` claims a request (moves it to `inbox/claimed/`, out of the writer's reach),
+validates it, and runs `agent new --sandbox --file <prompt> <repo> <task>` in its own systemd scope so the tmux
+session outlives the service. The outcome is `inbox/results/<task>.result` (`launched`, `rejected` or `failed`,
+with the reason or the agent's output).
+
+What `run` accepts:
+
+- **Only prepared repos.** `repos/<repo>/.git` (a base clone), `repos/<repo>.md` (the host note) and
+  `repos/<repo>.conf` (the opt-in: blank lines, comments, and `IMAGE=<image>`; the image defaults to
+  `isengard-agent`). It never clones and never takes a path or URL.
+- **Strict names.** Task `[a-z0-9][a-z0-9-]{0,39}`, repo `[A-Za-z0-9][A-Za-z0-9_.-]{0,63}`, and the task must not
+  already be an agent or a result.
+- **Data, not code.** Requests are parsed with a regex, never sourced; symlinks, extra lines, blank or oversized
+  prompts (over 32 KB) are rejected; the prompt reaches `agent new` as a file.
+- **The cap.** At `INBOX_MAX_ACTIVE` (default 4) working or needs-you agents, requests stay pending; the timer retries.
+- **Launches never reach GitHub.** `submit` only starts agents. Opening a PR is a separate, narrower request
+  (below). `rm`, `token` and `git push` stay with a person.
+
+### Reviewing and opening a PR from the inbox
+
+The launcher can also read an agent's work and, once it is satisfied or wants CI to be the judge, open a PR. This is
+what makes the whole loop drivable from a phone: start an agent, watch it, check its diff, open the PR, then follow
+the PR in the GitHub app.
+
+```
+agent-inbox diff <task>                           # ask the host for the agent's log, stat and patch
+agent-inbox diff-status <task> [--wait [secs]]    # read it (results/<task>.diff.result, patch capped at 200 KB)
+agent-inbox pr <task> <title-file> <body-file>    # ask the host to push the branch and open a DRAFT PR
+agent-inbox pr-status <task> [--wait [secs]]      # status=opened + url=..., or why not
+```
+
+These requests name only a task. The host takes the repo, branch and base from its own `state/<task>.env` (parsed,
+never sourced), and `run` refuses unless all of these hold:
+
+- the agent is a **sandbox** agent on its own `agent/<task>` branch, in a repo enabled for the inbox (`repos/<repo>.conf`);
+- for `pr`: the agent's status is **`done`**, the branch has **commits**, and **no PR was already opened** for the task;
+- for `pr`: the diff **does not touch CI or review config**: `.github/`, `.gitlab-ci*`, `.circleci/`, `.buildkite/`,
+  `azure-pipelines*`, `Jenkinsfile`, `CODEOWNERS`, `docs/CODEOWNERS`, `.gitmodules`. Deletions and renames count.
+  Those requests end as `status=needs-manual-review` and name the files. A branch that edits a workflow would run
+  agent-chosen code in CI with the repo's secrets, so a person looks at the diff and runs `agent pr` themselves;
+- the title is one line of at most 200 bytes and the body at most 20 KB. They are read from files and passed as
+  `--title=<text>` and `--body-file=<file>`; no shell sees them.
+
+The PR is always a **draft**, always the agent's own branch against the default branch, pushed with the host's `gh`
+login. GitHub credentials never reach a sandbox or the launcher. Mark the PR ready from the GitHub app when CI and
+the diff look right.
+
+Residual risk, accepted: **the branch's own code runs in CI**. Tests, build scripts and lockfiles are normal
+changes and are not blocked, and same-repo PRs get the repo's Actions secrets. Keep secrets out of the workflows that
+run on pull requests (or require approval for them in the repo's Actions settings) if the repo has any worth protecting.
+
+Install on the host (outside any sandbox): `scripts/install-inbox.sh`. The sandboxed session needs write access to
+`~/agents/inbox/requests` only (Claude Code setting `sandbox.filesystem.allowWrite`). For a headless server, also
+`loginctl enable-linger $USER`, or the watcher stops at logout.
+
+## Notifications: knowing when to look
+
+`agent-notify` (a systemd user service, `scripts/install-notify.sh`) watches what the harness already writes and pings you
+so you do not have to poll `agent ls` from a phone:
+
+| Notification | When |
+|---|---|
+| `<task>: done` | a `done` event in `state/<task>.d/events` or `events.log` |
+| `<task>: needs you` (high priority) | a `needs-you` event, with the agent's message |
+| `<task> may be stuck` (high) | status `working` with no change for `STALL_MINUTES` (default 60). Covers the rough edge where an error fires no hook |
+| `PR opened: <task>` | an inbox `pr` request succeeded; the body is the PR URL |
+| `PR failed` / `PR refused` / `PR needs your review` (high) | the inbox `pr` outcomes that need you |
+| `Launch failed: <task>` | an inbox launch was rejected or failed (successful launches are silent) |
+
+Every notification is appended to `~/agents/notify.log`. Nothing is sent anywhere until `~/.config/agent-notify.conf`
+sets `NTFY_URL` (a topic URL on an ntfy server, optionally with `NTFY_TOKEN_FILE`) or `NOTIFY_CMD` (an absolute path to
+a script called as `script <title> <body> <kind>`). `agent-notify test` sends a test message through the channel.
+
+The first pass only records where each log ends, so old events are never replayed. Event files are written by agents, so
+their text is untrusted: the task name comes from the file name, the event word must be `done` or `needs-you`, text is
+reduced to printable ASCII and cut to 160 characters, duplicates within 30 s are dropped, and one pass sends at most 5
+notifications followed by one "N more" summary. With ntfy, the topic URL is the only secret: make it long and random,
+or use a self-hosted server with a token. Titles and bodies contain task names and short excerpts, so a public server
+sees those.

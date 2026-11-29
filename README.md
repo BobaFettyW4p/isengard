@@ -10,10 +10,15 @@ It is reached over Tailscale and runs Claude Code agents, each in its own git wo
 | Path | What it is |
 |---|---|
 | [`bin/agent`](bin/agent) | The agent manager (bash). One worktree + tmux session per agent. |
+| [`bin/agent-inbox`](bin/agent-inbox) | Lets a sandboxed Claude session request sandboxed agents, read their diffs, and open draft PRs through a request directory; a host-side watcher validates each request and does the work. |
+| [`bin/agent-notify`](bin/agent-notify) | Pings you (ntfy or a command of your choice) when an agent finishes, needs you or looks stuck, and when an inbox PR opens or fails. |
+| [`systemd/`](systemd), [`scripts/install-inbox.sh`](scripts/install-inbox.sh), [`scripts/install-notify.sh`](scripts/install-notify.sh) | The watchers' user units and installers. |
 | [`sandbox/`](sandbox) | Image sources for sandboxed agents (Containerfile, in-container hook, baked Claude config). |
 | [`scripts/install-agent.sh`](scripts/install-agent.sh) | Installs `agent` to `~/.local/bin`, copies the sandbox sources, runs first-time setup. |
 | [`tests/lifecycle.sh`](tests/lifecycle.sh) | End-to-end test of `agent` using a fake agent (no API usage). |
 | [`tests/sandbox.sh`](tests/sandbox.sh) | Same for `--sandbox`: a fake agent in a real container. |
+| [`tests/inbox.sh`](tests/inbox.sh) | `agent-inbox` validation, launch, diff and PR rules, with a fake `agent`. |
+| [`tests/notify.sh`](tests/notify.sh) | `agent-notify` event handling, rate limits and channels, with a fake sink and curl. |
 | [`docs/server-setup.md`](docs/server-setup.md) | Runbook: how the server was set up, in order, with the gotchas. |
 | [`docs/agent-harness.md`](docs/agent-harness.md) | How `agent` works: statuses, hooks, allowlist, limits, rough edges. |
 | [`docs/local-models.md`](docs/local-models.md) | What fits in 8 GB of VRAM, and what hardware upgrades would change. |

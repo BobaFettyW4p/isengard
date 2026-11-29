@@ -1,0 +1,12 @@
+[Unit]
+Description=Notify when agents finish, need you, or get stuck, and when inbox PRs open or fail
+
+[Service]
+Type=simple
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.local/bin/agent-notify run
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target
