@@ -1,0 +1,11 @@
+[Unit]
+Description=Submit the next ready plan tasks to agent-inbox
+# Nothing to do until a plan is configured (scripts/install-next.sh writes the file).
+ConditionPathExists=%h/.config/agent-next.conf
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=%h/.config/agent-next.conf
+ExecStart=%h/.local/bin/agent-next
+TimeoutStartSec=300
