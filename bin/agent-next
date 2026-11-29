@@ -128,9 +128,13 @@ fresh_name() {  # fresh_name <name>: <name>, or <name>-2, -3, ... if taken
 }
 
 active_count() {
-  local n p
+  local n p f
   n="$("$AGENT" ls 2>/dev/null | awk 'NR > 1 && ($3 == "working" || $3 == "needs-you") { n++ } END { print n + 0 }')"
-  p="$(find "$INBOX/requests" "$INBOX/claimed" -maxdepth 1 -name '*.env' 2>/dev/null | wc -l)"
+  p="$(find "$INBOX/requests" -maxdepth 1 -name '*.env' 2>/dev/null | wc -l)"
+  # A claimed request stays in claimed/ for good; it is only in flight until its result is written.
+  for f in "$INBOX/claimed/"*.env; do
+    [[ -e "$f" && ! -e "$INBOX/results/$(basename "$f" .env).result" ]] && p=$((p + 1))
+  done
   echo $((n + p))
 }
 
