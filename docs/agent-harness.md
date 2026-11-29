@@ -291,3 +291,44 @@ reduced to printable ASCII and cut to 160 characters, duplicates within 30 s are
 notifications followed by one "N more" summary. With ntfy, the topic URL is the only secret: make it long and random,
 or use a self-hosted server with a token. Titles and bodies contain task names and short excerpts, so a public server
 sees those.
+
+## Plans: dispatching a dependency graph of tasks (`agent-next`)
+
+`agent-next` turns a repo's `tasks/` directory into a queue for the inbox. Each card is a Markdown file that starts with a front-matter block:
+
+```yaml
+---
+id: c1                    # unique in the plan
+name: c1-split-core-net   # task/agent name: "<id>-...", [a-z0-9-], at most 40 chars; the branch is agent/<name>
+repo: cratchet            # the inbox repo the agent works in
+deps: [c0]                # ids that must be merged first
+kind: agent               # agent | human-verify (dispatched) | human | blocked | optional (never dispatched)
+status: done              # optional, for human tasks that have no agent branch
+---
+```
+
+```
+agent-next -n dantes        # print the board, submit nothing
+agent-next dantes           # submit what is ready, up to the free slots
+agent-next --retry c1 dantes   # resubmit a failed task under a fresh name (c1-split-core-net-2)
+```
+
+Cards are read from the plan's default branch on `origin`, after a fetch of its base clone under `~/agents/repos/<plan>`. Working trees are never read. State is derived each run and never stored:
+
+| State | Meaning |
+|---|---|
+| `merged` | A merged PR in the task's repo from any `agent/<id>-*` branch (so a retry counts), or `status: done`. |
+| `review` | An open PR from `agent/<id>-*`. |
+| `running` | An agent state file or an inbox request named `<id>-*`. |
+| `failed` | An inbox result exists but nothing is running and no PR is open: the request was rejected or failed, or the agent was removed without a PR. Never resubmitted on its own; use `--retry <id>`. |
+| `ready` | The kind is dispatchable and every dependency is merged. |
+| `waiting` | Some dependency isn't merged yet (an unknown id shows as `id?`). |
+| `human`, `blocked`, `optional` | Shown, never dispatched. |
+
+Each ready task becomes one `agent-inbox submit <repo> <name> <prompt>`. The prompt is a fixed preamble (task id, branch, "commit and stop, don't push", the final-message checklist), then the card, then the plan's `PLAN.md`. It must fit the inbox's 32 KB limit, or the task is skipped with a warning. Submissions stop at `NEXT_MAX` (default: the inbox cap of 4) minus active agents and pending requests.
+
+If `gh` fails for a repo, nothing in that repo is submitted that run, because PR state is unknown. The inbox does all the validation and launching. Every submit is logged to `~/agents/next.log`, and `agent-notify` reports launch failures as usual.
+
+**Running it on a timer.** `scripts/install-next.sh` installs `agent-next.timer`, which runs every 10 minutes once `~/.config/agent-next.conf` sets `NEXT_PLANS=<plan> ...`. The loop is then: an agent finishes and notify pings you; you open the draft PR (`agent-inbox pr`) or, for a PR that touches CI, `agent pr`; you merge; within 10 minutes the tasks that merge unblocked are submitted. Run `agent clean` now and then to remove merged agents.
+
+Every repo a plan's cards name must be prepared for the inbox: a base clone, a `repos/<repo>.md` note, and a `repos/<repo>.conf` with `IMAGE=` for its toolchain.

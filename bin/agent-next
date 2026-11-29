@@ -1,0 +1,268 @@
+#!/usr/bin/env bash
+# agent-next: dispatch the next ready tasks of a plan to agent-inbox.
+#
+#   agent-next [-n] [--retry <id>] [<plan-repo>...]
+#
+# A plan is a repo prepared for the inbox (a base clone under ~/agents/repos) whose tasks/ directory
+# holds one Markdown card per task, each starting with a front-matter block:
+#
+#   ---
+#   id: c1                    # [a-z0-9]+, unique in the plan
+#   name: c1-split-core-net   # agent/task name: starts with "<id>-", [a-z0-9-], at most 40 chars
+#   repo: cratchet            # inbox repo the agent works in
+#   deps: [c0]                # ids that must be merged first
+#   kind: agent               # agent | human-verify (dispatched) | human | blocked | optional (not)
+#   status: done              # optional; marks a human task finished
+#   ---
+#
+# The cards are read from the plan's default branch on origin (never a working tree). A task's state
+# is derived, never stored:
+#   merged   a merged PR in its repo from agent/<id>-*   (or status: done)
+#   review   an open PR from agent/<id>-*
+#   running  an agent state file, or an inbox request, named <id>-*
+#   failed   its last inbox result is rejected/failed, or it was launched and later removed without a PR;
+#            reported, never resubmitted on its own: `--retry <id>` submits it under a fresh name (<name>-2, ...)
+#   ready    dispatchable kind, and every dep merged
+#   waiting  some dep not merged yet
+# Ready tasks are submitted with `agent-inbox submit`, at most as many as there are free slots
+# (NEXT_MAX, default the inbox cap of 4, minus active agents and pending requests).
+# -n prints the board and submits nothing. With no plan arguments, NEXT_PLANS (space-separated) is used.
+set -euo pipefail
+
+AGENTS_HOME="${AGENTS_HOME:-$HOME/agents}"
+INBOX="$AGENTS_HOME/inbox"
+STATE="$AGENTS_HOME/state"
+AGENT="${AGENT_BIN:-$HOME/.local/bin/agent}"
+INBOX_BIN="${INBOX_BIN:-$HOME/.local/bin/agent-inbox}"
+MAX="${NEXT_MAX:-${INBOX_MAX_ACTIVE:-4}}"
+MAX_PROMPT=32768
+ID_RE='^[a-z0-9]+$'
+NAME_RE='^[a-z0-9][a-z0-9-]{0,39}$'
+REPO_RE='^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$'
+
+die() { echo "agent-next: $*" >&2; exit 1; }
+warn() { echo "agent-next: $*" >&2; }
+log() { mkdir -p "$AGENTS_HOME"; printf '%s %s\n' "$(date '+%F %T')" "$*" >> "$AGENTS_HOME/next.log"; }
+
+dry=0 retry=""
+plans=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -n|--dry-run) dry=1 ;;
+    --retry) [[ $# -ge 2 ]] || die "--retry needs a task id"; retry="$2"; shift ;;
+    -h|--help) sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -*) die "unknown option: $1" ;;
+    *) plans+=("$1") ;;
+  esac
+  shift
+done
+if (( ${#plans[@]} == 0 )); then
+  read -r -a plans <<<"${NEXT_PLANS:-}"
+  (( ${#plans[@]} )) || die "usage: agent-next [-n] [--retry <id>] <plan-repo>...  (or set NEXT_PLANS)"
+fi
+[[ -z "$retry" || "$retry" =~ $ID_RE ]] || die "bad task id '$retry'"
+
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+# --- reading cards --------------------------------------------------------------------------
+# Prints "key<TAB>value" for each front-matter line of the card on stdin. Values are data: trailing
+# " # comment" is dropped, surrounding quotes and whitespace are trimmed, nothing is evaluated.
+front_matter() {
+  awk 'NR == 1 && $0 != "---" { exit }
+       NR > 1 && $0 == "---" { exit }
+       NR > 1 {
+         line = $0; sub(/[ \t]+#.*$/, "", line)
+         if (match(line, /^[a-z_]+:/)) {
+           key = substr(line, 1, RLENGTH - 1); val = substr(line, RLENGTH + 1)
+           gsub(/^[ \t"]+|[ \t"]+$/, "", val)
+           print key "\t" val
+         }
+       }'
+}
+
+# --- state lookups --------------------------------------------------------------------------
+# One gh call per repo: "<STATE> <headRefName>" for its recent PRs, cached for the run.
+prs_for() {
+  local repo="$1" cache="$TMP/prs-$1"
+  if [[ ! -f "$cache" ]]; then
+    if ! (cd "$AGENTS_HOME/repos/$repo" && gh pr list --state all --limit 300 \
+            --json state,headRefName --jq '.[] | "\(.state) \(.headRefName)"') > "$cache" 2>"$TMP/gh-err"; then
+      warn "gh pr list failed for $repo: $(head -n1 "$TMP/gh-err")"
+      : > "$cache"; touch "$TMP/gh-failed-$repo"
+    fi
+  fi
+  cat "$cache"
+}
+
+has_pr() {  # has_pr <repo> <id> <STATE>
+  prs_for "$1" | awk -v s="$3" -v p="agent/$2-" '$1 == s && index($2, p) == 1 { f = 1 } END { exit !f }'
+}
+
+# Names (without extension) of files in <dir> matching <id>-*<ext>.
+names_in() {  # names_in <dir> <id> <ext>
+  local f
+  for f in "$1/$2-"*"$3"; do [[ -e "$f" ]] && basename "$f" "$3"; done
+  return 0
+}
+
+running() {  # running <id>: an agent or an inbox request exists for it
+  [[ -n "$(names_in "$STATE" "$1" .env; names_in "$INBOX/requests" "$1" .env; names_in "$INBOX/claimed" "$1" .env)" ]]
+}
+
+failed() {  # failed <id>: some result exists for it, but nothing is running and no PR is open
+  [[ -n "$(names_in "$INBOX/results" "$1" .result)" ]]
+}
+
+used_name() {  # a name the inbox would refuse
+  [[ -e "$STATE/$1.env" || -e "$INBOX/requests/$1.env" || -e "$INBOX/claimed/$1.env" || -e "$INBOX/results/$1.result" ]]
+}
+
+fresh_name() {  # fresh_name <name>: <name>, or <name>-2, -3, ... if taken
+  local base="$1" n=2 cand="$1"
+  while used_name "$cand"; do
+    cand="$base-$n"; n=$((n + 1))
+    (( ${#cand} <= 40 )) || return 1
+  done
+  echo "$cand"
+}
+
+active_count() {
+  local n p
+  n="$("$AGENT" ls 2>/dev/null | awk 'NR > 1 && ($3 == "working" || $3 == "needs-you") { n++ } END { print n + 0 }')"
+  p="$(find "$INBOX/requests" "$INBOX/claimed" -maxdepth 1 -name '*.env' 2>/dev/null | wc -l)"
+  echo $((n + p))
+}
+
+# --- the prompt -----------------------------------------------------------------------------
+write_prompt() {  # write_prompt <out> <plan> <ref> <card-path> <id> <name> <repo>
+  local out="$1" plan="$2" ref="$3" card="$4" id="$5" name="$6" repo="$7"
+  {
+    cat <<EOF
+You are an unattended coding agent working on task ${id^^} of the "$plan" plan.
+You are in the $repo repo, mounted at /work, on your own branch agent/$name.
+
+Rules:
+- Do exactly what the task card below says. Its Scope and Out of scope are binding; put anything
+  else you notice under "Follow-ups" in your final message instead of doing it.
+- If /work/CLAUDE.md exists, follow it for build, test and format commands.
+- Commit your work on your branch in small, clear commits. You have no git credentials: do not push,
+  do not open pull requests, never touch the default branch. Commit and stop.
+- Other repos are not mounted. If the card tells you to look at one, clone it read-only into /tmp.
+- Finish with one message containing: a short summary; the card's Acceptance criteria as a checklist
+  (mark items with 🧑 as left for a person); the Verify commands you ran and their results; any
+  change to a Hand-off contract; and Follow-ups.
+
+The task card comes first, then the plan (PLAN.md) for context.
+
+======== TASK CARD: $card ========
+EOF
+    git -C "$AGENTS_HOME/repos/$plan" show "$ref:$card"
+    printf '\n======== PLAN.md ========\n'
+    git -C "$AGENTS_HOME/repos/$plan" show "$ref:PLAN.md" 2>/dev/null || echo "(no PLAN.md in the plan repo)"
+  } > "$out"
+}
+
+# --- one plan -------------------------------------------------------------------------------
+run_plan() {
+  local plan="$1" dir ref card id f
+  [[ "$plan" =~ $REPO_RE ]] || die "bad plan repo name '$plan'"
+  dir="$AGENTS_HOME/repos/$plan"
+  [[ -d "$dir/.git" ]] || die "plan '$plan' has no base clone at $dir"
+  if [[ "${NEXT_NO_FETCH:-0}" != 1 ]]; then
+    git -C "$dir" fetch --quiet origin || warn "fetch failed for $plan; using the last fetched cards"
+  fi
+  ref="$(git -C "$dir" symbolic-ref --quiet refs/remotes/origin/HEAD 2>/dev/null || echo refs/remotes/origin/main)"
+  git -C "$dir" rev-parse --verify --quiet "$ref" >/dev/null || die "plan '$plan' has no $ref"
+
+  # Load every card into ids[] and per-id files under $TMP/c/<id>.
+  local -a ids=()
+  local -A path=() name=() repo=() deps=() kind=() status=()
+  while IFS= read -r card; do
+    [[ "$card" == tasks/_* || "$card" != *.md ]] && continue
+    git -C "$dir" show "$ref:$card" | front_matter > "$TMP/fm"
+    id="$(awk -F'\t' '$1 == "id" { print $2 }' "$TMP/fm")"
+    if [[ ! "$id" =~ $ID_RE ]]; then warn "$card: no valid id; skipped"; continue; fi
+    if [[ -n "${path[$id]:-}" ]]; then warn "$card: duplicate id $id; skipped"; continue; fi
+    path[$id]="$card"
+    name[$id]="$(awk -F'\t' '$1 == "name" { print $2 }' "$TMP/fm")"
+    repo[$id]="$(awk -F'\t' '$1 == "repo" { print $2 }' "$TMP/fm")"
+    kind[$id]="$(awk -F'\t' '$1 == "kind" { print $2 }' "$TMP/fm")"
+    status[$id]="$(awk -F'\t' '$1 == "status" { print $2 }' "$TMP/fm")"
+    deps[$id]="$(awk -F'\t' '$1 == "deps" { print $2 }' "$TMP/fm" | tr -d '[]' | tr ',' ' ')"
+    if [[ ! "${name[$id]}" =~ $NAME_RE || "${name[$id]}" != "$id-"* ]]; then
+      warn "$card: name must start with '$id-' and match [a-z0-9-] (40 max); skipped"; unset "path[$id]"; continue
+    fi
+    if [[ ! "${repo[$id]}" =~ $REPO_RE ]]; then warn "$card: bad repo '${repo[$id]}'; skipped"; unset "path[$id]"; continue; fi
+    case "${kind[$id]}" in agent|human-verify|human|blocked|optional) ;;
+      *) warn "$card: unknown kind '${kind[$id]}'; skipped"; unset "path[$id]"; continue ;; esac
+    ids+=("$id")
+  done < <(git -C "$dir" ls-tree --name-only "$ref" tasks/ | sort -V)
+  (( ${#ids[@]} )) || die "plan '$plan' has no task cards under tasks/"
+
+  # Pass 1: merged / review / running / failed, independent of deps.
+  local -A st=()
+  for id in "${ids[@]}"; do
+    if [[ "${status[$id]}" == "done" ]]; then st[$id]=merged
+    elif [[ "${kind[$id]}" == human ]]; then st[$id]=human
+    elif has_pr "${repo[$id]}" "$id" MERGED; then st[$id]=merged
+    elif has_pr "${repo[$id]}" "$id" OPEN; then st[$id]=review
+    elif running "$id"; then st[$id]=running
+    elif failed "$id"; then st[$id]=failed
+    else st[$id]=""; fi
+  done
+  # Pass 2: what is left is ready, waiting, or not dispatchable.
+  local d missing
+  for id in "${ids[@]}"; do
+    [[ -n "${st[$id]}" ]] && continue
+    case "${kind[$id]}" in blocked|optional) st[$id]="${kind[$id]}"; continue ;; esac
+    missing=""
+    for d in ${deps[$id]}; do
+      if [[ -z "${path[$d]:-}" ]]; then missing+=" $d?"; elif [[ "${st[$d]}" != merged ]]; then missing+=" $d"; fi
+    done
+    if [[ -n "$missing" ]]; then st[$id]="waiting:${missing# }"; else st[$id]=ready; fi
+  done
+  # --retry turns one failed task back into a ready one.
+  if [[ -n "$retry" && -n "${path[$retry]:-}" ]]; then
+    [[ "${st[$retry]}" == failed ]] || die "--retry $retry: task is ${st[$retry]%%:*}, not failed"
+    st[$retry]=ready
+  fi
+
+  # Board.
+  printf '%-6s %-14s %-12s %s\n' ID STATE REPO NOTE
+  for id in "${ids[@]}"; do
+    local s="${st[$id]}" note="${name[$id]}"
+    case "$s" in
+      waiting:*) note="needs: ${s#waiting:}"; s=waiting ;;
+      failed) note="last result: $(sed -n 's/^status=//p' "$INBOX/results/$(names_in "$INBOX/results" "$id" .result | tail -n1).result" 2>/dev/null | head -n1); retry with --retry $id" ;;
+    esac
+    [[ -e "$TMP/gh-failed-${repo[$id]}" && "$s" != merged ]] && note+=" (gh failed: PR state unknown)"
+    printf '%-6s %-14s %-12s %s\n' "$id" "$s" "${repo[$id]}" "$note"
+  done
+
+  (( dry )) && return 0
+  local free=$((MAX - $(active_count))) n prompt
+  for id in "${ids[@]}"; do
+    [[ "${st[$id]}" == ready ]] || continue
+    # Never dispatch on a guess: if gh failed for the task's repo or a dep's repo, PR state is unknown.
+    if [[ -e "$TMP/gh-failed-${repo[$id]}" ]]; then warn "$id: PR state unknown for ${repo[$id]}; not submitted"; continue; fi
+    if (( free <= 0 )); then echo "at the cap of $MAX active agents; the rest wait for the next run"; break; fi
+    n="$(fresh_name "${name[$id]}")" || { warn "$id: no free name for ${name[$id]}"; continue; }
+    prompt="$TMP/prompt-$id"
+    write_prompt "$prompt" "$plan" "$ref" "${path[$id]}" "$id" "$n" "${repo[$id]}"
+    if (( $(wc -c < "$prompt") > MAX_PROMPT )); then
+      warn "$id: prompt is $(wc -c < "$prompt") bytes, over the inbox limit of $MAX_PROMPT; shorten the card or PLAN.md"; continue
+    fi
+    if "$INBOX_BIN" submit "${repo[$id]}" "$n" "$prompt"; then
+      log "$plan $id submitted as $n (${repo[$id]})"
+      free=$((free - 1))
+    else
+      warn "$id: agent-inbox submit failed"
+    fi
+  done
+}
+
+for p in "${plans[@]}"; do
+  (( ${#plans[@]} == 1 )) || echo "== $p"
+  run_plan "$p"
+done

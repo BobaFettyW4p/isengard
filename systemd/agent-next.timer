@@ -1,0 +1,10 @@
+[Unit]
+Description=Check plans for newly unblocked tasks (after merges) every 10 minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitInactiveSec=10min
+Unit=agent-next.service
+
+[Install]
+WantedBy=timers.target
