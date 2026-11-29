@@ -150,6 +150,25 @@ for i in $(seq 1 30); do [[ -s "$T/argv.out" ]] && break; sleep 0.5; done
 "$A" rm filetest --force >/dev/null 2>&1 || true
 pass "agent new --file reads the task from a file"
 
+# Long task (~40 KB, past tmux's command-length limit): must still arrive as one intact argument.
+long=""
+while (( ${#long} < 40000 )); do long+="$prompt"$'\n'; done
+long="${long%$'\n'}"
+rm -f "$T/argv.out"
+printf '%s\n' "$long" | AGENT_CMD="$T/argv.sh" "$A" new "$T/repo" longstdin - >/dev/null 2>&1 || fail "agent new with long stdin task"
+for i in $(seq 1 30); do [[ -s "$T/argv.out" ]] && break; sleep 0.5; done
+cmp -s "$T/argv.out" <(printf '%s' "$long") || fail "long stdin task mangled ($(wc -c < "$T/argv.out") bytes)"
+[[ "$(stat -c %a "$AGENTS_HOME/state/longstdin.task")" == 600 ]] || fail "task file is not private"
+"$A" rm longstdin --force >/dev/null 2>&1 || true
+[[ ! -e "$AGENTS_HOME/state/longstdin.task" ]] || fail "rm left the task file behind"
+rm -f "$T/argv.out"
+printf '%s\n' "$long" > "$T/long.md"
+AGENT_CMD="$T/argv.sh" "$A" new --file "$T/long.md" "$T/repo" longfile >/dev/null 2>&1 || fail "agent new --file with long task"
+for i in $(seq 1 30); do [[ -s "$T/argv.out" ]] && break; sleep 0.5; done
+cmp -s "$T/argv.out" <(printf '%s' "$long") || fail "long --file task mangled ($(wc -c < "$T/argv.out") bytes)"
+"$A" rm longfile --force >/dev/null 2>&1 || true
+pass "agent new passes a 40 KB task intact (stdin and --file)"
+
 if command -v python3 >/dev/null 2>&1; then
   rm -f "$T/argv.out"
   printf '#!/usr/bin/env bash\ncp %q "$1"\n' "$T/prompt.md" > "$T/editor.sh"; chmod +x "$T/editor.sh"

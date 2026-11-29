@@ -128,6 +128,19 @@ echo x > "$clone/dirty.txt"
 if "$A" rm "$NAME" >/dev/null 2>&1; then fail "rm should refuse a dirty sandbox clone"; fi
 pass "rm refuses a dirty sandbox clone"
 
+# A long task (~40 KB, past tmux's command-length limit) must reach the container intact.
+# The "script" is a here-doc that copies a 40 KB payload (quotes, $, backticks) to the state dir.
+payload=""
+while (( ${#payload} < 40000 )); do payload+=$'multi-line "quoted" $HOME `ticks` \'single\'\n'; done
+long="cat > /agent-state/long.out <<'LONGEOF'"$'\n'"${payload}LONGEOF"$'\n'"sleep 120"
+out="$("$A" new --sandbox "$T/repo" longsb "$long" 2>&1)" || fail "agent new --sandbox with long task: $out"
+for i in $(seq 1 40); do [[ -s "$AGENTS_HOME/state/longsb.d/long.out" ]] && break; sleep 0.5; done
+cmp -s "$AGENTS_HOME/state/longsb.d/long.out" <(printf '%s' "$payload") || fail "long sandbox task mangled"
+[[ "$(stat -c %a "$AGENTS_HOME/state/longsb.d/task")" == 600 ]] || fail "sandbox task file is not private"
+"$A" rm longsb --force >/dev/null || fail "rm longsb failed"
+[[ ! -e "$AGENTS_HOME/state/longsb.d" ]] || fail "longsb state not removed"
+pass "sandbox: a 40 KB task arrives intact"
+
 "$A" rm "$NAME" --force >/dev/null || fail "rm --force failed"
 [[ ! -d "$clone" ]] || fail "clone not removed"
 [[ ! -e "$AGENTS_HOME/state/$NAME.d" ]] || fail "state dir not removed"

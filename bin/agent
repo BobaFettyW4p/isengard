@@ -217,8 +217,14 @@ new_sandbox() {
     "$IMAGE")
   # shellcheck disable=SC2206
   args+=($SANDBOX_CMD)
-  if [[ -n "$task" ]]; then args+=("$task"); fi
-  tmux new-session -d -s "$(sess "$name")" -c "$clone" "$(printf '%q ' "${args[@]}")"
+  local cmd
+  cmd="$(printf '%q ' "${args[@]}")"
+  # The task goes in a private file, not the tmux command line (tmux rejects ~15 KB+); the shell reads it at start.
+  if [[ -n "$task" ]]; then
+    (umask 077; printf '%s' "$task" > "$dir/task")
+    cmd+="\"\$(cat $(printf %q "$dir/task"))\""
+  fi
+  tmux new-session -d -s "$(sess "$name")" -c "$clone" "$cmd"
   tmux set-option -t "$(sess "$name")" remain-on-exit on >/dev/null
   echo "started '$name' in a sandbox on $branch (base $base)"
   echo "  clone:    $clone"
@@ -311,7 +317,11 @@ cmd_new() {
     scope="systemd-run --user --scope --quiet -p MemoryMax=$MEM_MAX -p CPUQuota=$CPU_QUOTA -- "
   fi
   cmd="env AGENT_NAME=$(printf %q "$name") AGENTS_HOME=$(printf %q "$AGENTS_HOME") ${scope}$AGENT_CMD"
-  if [[ -n "$task" ]]; then cmd+=" $(printf %q "$task")"; fi
+  # The task goes in a private file, not the tmux command line (tmux rejects ~15 KB+); the shell reads it at start.
+  if [[ -n "$task" ]]; then
+    (umask 077; printf '%s' "$task" > "$STATE/$name.task")
+    cmd+=" \"\$(cat $(printf %q "$STATE/$name.task"))\""
+  fi
   tmux new-session -d -s "$(sess "$name")" -c "$wt" "$cmd"
   tmux set-option -t "$(sess "$name")" remain-on-exit on >/dev/null
   # Claude records folder trust per main repo; the first agent in a repo blocks on the prompt.
@@ -428,7 +438,7 @@ cmd_rm() {
   fi
   tmux kill-session -t "$(sess "$name")" 2>/dev/null || true
   if [[ -d "$WORKTREE" ]]; then git -C "$REPO" worktree remove ${force:+--force} "$WORKTREE"; fi
-  rm -f "$STATE/$name.env" "$STATE/$name.status"
+  rm -f "$STATE/$name.env" "$STATE/$name.status" "$STATE/$name.task"
   echo "removed '$name'; branch $BRANCH kept (delete: git -C $REPO branch -D $BRANCH)"
 }
 
