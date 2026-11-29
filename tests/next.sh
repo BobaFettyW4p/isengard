@@ -153,6 +153,23 @@ board
 [[ "$(state a3)" == ready ]] || fail "cards come from origin after a fetch"
 pass "cards are read from origin's default branch"
 
+# The cap counts live work only: claimed requests with a result are history, not load.
+rm -f "$A/inbox/requests/"*; : > "$T/ls"
+for t in z1 z2 z3 z4 z5; do
+  : > "$A/inbox/claimed/$t.env"; : > "$A/inbox/claimed/$t.prompt"; printf 'status=launched\n' > "$A/inbox/results/$t.result"
+done
+: > "$A/inbox/claimed/z1.prreq"; : > "$A/inbox/claimed/z1.pr.title"
+NEXT_NO_FETCH=1 NEXT_MAX=2 "$NEXT" plan > "$T/out" 2>&1
+[[ -f "$A/inbox/requests/a2-second.env" && -f "$A/inbox/requests/a3-third.env" ]] || fail "finished claimed requests must not use cap slots"
+pass "cap: claimed requests that have a result are not counted"
+
+rm -f "$A/inbox/requests/"* "$A/inbox/results/z4.result" "$A/inbox/results/z5.result"
+NEXT_NO_FETCH=1 NEXT_MAX=2 "$NEXT" plan > "$T/out" 2>&1
+[[ -z "$(ls "$A/inbox/requests")" ]] || fail "claimed requests without a result must count toward the cap"
+grep -q 'at the cap of 2' "$T/out" || fail "cap message missing"
+pass "cap: claimed requests without a result still count"
+rm -f "$A/inbox/claimed/z"*
+
 # Oversized prompt.
 head -c 40000 /dev/zero | tr '\0' x > "$T/src/PLAN.md"
 git -C "$T/src" commit -qam big; git -C "$T/src" push -q "$T/origin.git" main
