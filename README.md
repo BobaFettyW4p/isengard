@@ -12,14 +12,16 @@ It is reached over Tailscale and runs Claude Code agents, each in its own git wo
 | [`bin/agent`](bin/agent) | The agent manager (bash). One worktree + tmux session per agent. |
 | [`bin/agent-inbox`](bin/agent-inbox) | Lets a sandboxed Claude session request sandboxed agents, read their diffs, and open draft PRs through a request directory; a host-side watcher validates each request and does the work. |
 | [`bin/agent-next`](bin/agent-next) | Dispatches a plan: reads task cards (front matter with deps) from a repo's `tasks/`, derives each task's state from PRs and the inbox, and submits the ready ones to `agent-inbox`. |
+| [`bin/agent-review`](bin/agent-review) | On a timer, runs each repo's tests on finished sandbox agents' branches (in a network-less container) and asks `agent-inbox` for a draft PR when they pass; flags the rest. |
 | [`bin/agent-notify`](bin/agent-notify) | Pings you (ntfy or a command of your choice) when an agent finishes, needs you or looks stuck, and when an inbox PR opens or fails. |
-| [`systemd/`](systemd), [`scripts/install-inbox.sh`](scripts/install-inbox.sh), [`scripts/install-notify.sh`](scripts/install-notify.sh), [`scripts/install-next.sh`](scripts/install-next.sh) | The watchers' user units and installers. |
+| [`systemd/`](systemd), [`scripts/install-inbox.sh`](scripts/install-inbox.sh), [`scripts/install-notify.sh`](scripts/install-notify.sh), [`scripts/install-next.sh`](scripts/install-next.sh), [`scripts/install-review.sh`](scripts/install-review.sh) | The watchers' user units and installers. |
 | [`sandbox/`](sandbox) | Image sources for sandboxed agents (Containerfile, in-container hook, baked Claude config). |
 | [`scripts/install-agent.sh`](scripts/install-agent.sh) | Installs `agent` to `~/.local/bin`, copies the sandbox sources, runs first-time setup. |
 | [`tests/lifecycle.sh`](tests/lifecycle.sh) | End-to-end test of `agent` using a fake agent (no API usage). |
 | [`tests/sandbox.sh`](tests/sandbox.sh) | Same for `--sandbox`: a fake agent in a real container. |
 | [`tests/inbox.sh`](tests/inbox.sh) | `agent-inbox` validation, launch, diff and PR rules, with a fake `agent`. |
 | [`tests/next.sh`](tests/next.sh) | `agent-next` board states, dispatch, cap, retries and gh failure, with a fake `gh` and `agent`. |
+| [`tests/review.sh`](tests/review.sh) | `agent-review` verdicts, test containers, PR text, limits and opt-in rules, with a fake `agent` and `podman`. |
 | [`tests/notify.sh`](tests/notify.sh) | `agent-notify` event handling, rate limits and channels, with a fake sink and curl. |
 | [`docs/server-setup.md`](docs/server-setup.md) | Runbook: how the server was set up, in order, with the gotchas. |
 | [`docs/agent-harness.md`](docs/agent-harness.md) | How `agent` works: statuses, hooks, allowlist, limits, rough edges. |

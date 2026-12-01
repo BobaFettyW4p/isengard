@@ -332,3 +332,50 @@ If `gh` fails for a repo, nothing in that repo is submitted that run, because PR
 **Running it on a timer.** `scripts/install-next.sh` installs `agent-next.timer`, which runs every 10 minutes once `~/.config/agent-next.conf` sets `NEXT_PLANS=<plan> ...`. The loop is then: an agent finishes and notify pings you; you open the draft PR (`agent-inbox pr`) or, for a PR that touches CI, `agent pr`; you merge; within 10 minutes the tasks that merge unblocked are submitted. Run `agent clean` now and then to remove merged agents.
 
 Every repo a plan's cards name must be prepared for the inbox: a base clone, a `repos/<repo>.md` note, and a `repos/<repo>.conf` with `IMAGE=` for its toolchain.
+
+## Review: tests decide which finished agents get a draft PR
+
+`agent-review` closes the loop the inbox leaves open: nobody has to ask for a PR. A systemd timer (every 10 minutes)
+looks at `agent ls`, and for each finished sandbox agent it runs the repo's tests on the agent's branch. If they pass it
+submits a `pr` request to `agent-inbox`, so every inbox rule still applies (draft only, `done`, commits, CI paths).
+Anything else is flagged and `agent-notify` pings you.
+
+```
+agent-review run [-n]     one pass (the timer runs this); -n lists what it would review, and changes nothing
+agent-review status       the latest verdict per agent
+```
+
+Opt a repo in with `~/agents/repos/<repo>.review` (host-owned, parsed never sourced, no symlinks), next to the
+`<repo>.conf` that already opts it in to the inbox:
+
+```
+TEST_CMD=ctest --test-dir build        # bash -c, cwd = the branch root, one line
+TEST_TIMEOUT=1800                      # seconds, at most 7200
+```
+
+`TEST_CMD` comes from this file and never from the branch, because the branch is what is being judged. It runs in
+the repo's inbox image with the same limits as `--sandbox` (no network, `--cap-drop=ALL`, memory and CPU caps),
+with a scratch directory as its only mount. The branch is streamed in as `git archive` and unpacked **inside** the
+container, so nothing the agent wrote is ever opened or executed on the host. The toolchain has to be baked into the
+image, and the command can only use what works offline (see each repo's host note for what the sandbox can't run).
+
+Verdicts (`review/results/<task>.result`, one line each in `review/log`, test output in `review/logs/<task>.test.log`):
+
+| Verdict | Meaning | Pings you |
+|---|---|---|
+| `pr-requested` | Tests passed; a draft PR was requested from `agent-inbox` (it reports the PR itself) | no |
+| `tests-failed` | Non-zero exit or timeout; no PR | yes |
+| `manual-review` | The diff touches CI or review config; its code is not run | yes |
+| `no-commits` | The agent finished without committing anything | no |
+| `error` | Something on the host failed (podman missing, `agent-inbox pr` refused); retried after 30 minutes | yes |
+
+Each finish is reviewed once, keyed on the `done <epoch>` stamp the agent's hook writes. An agent that is resumed
+and finishes again is reviewed again. A pass reviews at most `REVIEW_MAX` (default 2) agents.
+
+Limits to keep in mind:
+
+- **Passing tests is a filter, not an approval.** An agent can edit or delete the tests it is judged by. The PR is a
+  draft, you read it before merging, and CI runs again on GitHub.
+- The PR title and body are built from the agent's commit messages. `@` and backticks are stripped and the quoted text
+  sits in code fences, so a commit message can't ping people or inject markdown.
+- The `done` stamp is agent-writable. It can only decide whether a branch is looked at, never the verdict.

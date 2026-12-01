@@ -106,8 +106,15 @@ names_in() {  # names_in <dir> <id> <ext>
   return 0
 }
 
-running() {  # running <id>: an agent or an inbox request exists for it
-  [[ -n "$(names_in "$STATE" "$1" .env; names_in "$INBOX/requests" "$1" .env; names_in "$INBOX/claimed" "$1" .env)" ]]
+running() {  # running <id>: an agent or an inbox request is in flight for it
+  local n
+  [[ -z "$(names_in "$STATE" "$1" .env; names_in "$INBOX/requests" "$1" .env)" ]] || return 0
+  # A claimed request stays in claimed/ for good; it is in flight only until its result is written.
+  # Without this check a launch that failed would read as "running" forever and could never be retried.
+  while IFS= read -r n; do
+    [[ -e "$INBOX/results/$n.result" ]] || return 0
+  done < <(names_in "$INBOX/claimed" "$1" .env)
+  return 1
 }
 
 failed() {  # failed <id>: some result exists for it, but nothing is running and no PR is open

@@ -28,7 +28,7 @@ Built: `agent new --sandbox` (see [agent-harness.md](agent-harness.md#sandbox-mo
 
 - **Task queue (partly done):** `agent-inbox` takes requests from a sandboxed Claude session, and `agent-next` feeds it from a plan's task cards as their dependencies merge. Still to do: a GitHub issue labelled `agent` triggers a runner on the server, which makes a worktree, works the task, and opens a PR. A self-hosted Actions runner could be the trigger.
 - **Scheduled agents** via `systemd` timers: dependency bumps, flaky-test triage, health checks, daily digests.
-- **Builder plus reviewer:** a second agent with a fresh context and a stricter prompt reviews the first one's diff before it reaches a human.
+- **Builder plus reviewer (partly done):** `agent-review` gates PRs on the repo's tests passing. Still to do: a second reviewer with a fresh context (a Claude agent, or a local model that may only downgrade a verdict to manual review, never approve one) and flagging diffs that delete or weaken tests.
 - **Phone push** when an agent finishes or is blocked (e.g. ntfy over Tailscale).
 - **A real "stuck" signal:** a hook for API and auth errors, so those stop showing as `working`.
 - **Sidecar models:** a small local model (Ollama in a GPU container) for triage, summaries and embeddings; see [local-models.md](local-models.md).
