@@ -1,0 +1,176 @@
+#!/usr/bin/env bash
+# Test for bin/agent-review with a fake `agent` and a fake `podman`, real git repos, and the real
+# agent-inbox (a PR request is only files). No containers, tmux, network or API usage.
+# Uses a temp AGENTS_HOME; it does not touch ~/agents.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+BIN="$ROOT/bin/agent-review"
+T="$(mktemp -d)"
+trap 'rm -rf "$T"' EXIT
+export AGENTS_HOME="$T/agents"
+export AGENT_BIN="$T/fake-agent"
+export INBOX_BIN="$ROOT/bin/agent-inbox"
+export PATH="$T/bin:$PATH"
+export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.com GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.com
+A="$AGENTS_HOME"
+mkdir -p "$T/bin" "$A/state" "$A/repos" "$A/inbox/requests" "$A/inbox/claimed" "$A/inbox/results"
+
+fail() { echo "FAIL: $*" >&2; exit 1; }
+pass() { echo "ok   - $*"; }
+
+# Fake `agent`: ls prints $T/statuses; diff records the call (the branch already exists in the repo).
+cat > "$AGENT_BIN" <<EOF
+#!/usr/bin/env bash
+if [[ "\$1" == ls ]]; then echo "NAME REPO STATUS AGE LAST"; cat "$T/statuses" 2>/dev/null; exit 0; fi
+if [[ "\$1" == diff ]]; then echo "diff \$2" >> "$T/diff-calls"; exit 0; fi
+exit 1
+EOF
+chmod +x "$AGENT_BIN"
+
+# Fake `podman`: records arguments and the file list of the tar fed on stdin; exits with $T/podman-rc.
+cat > "$T/bin/podman" <<EOF
+#!/usr/bin/env bash
+[[ "\$1" == rm ]] && exit 0
+{ for a in "\$@"; do echo "arg=\$a"; done; echo ---; } >> "$T/podman-calls"
+tar -t >> "$T/podman-tar" 2>/dev/null
+echo "fake test output"
+[[ -e "$T/podman-sleep" ]] && exec sleep 5
+exit "\$(cat "$T/podman-rc" 2>/dev/null || echo 0)"
+EOF
+chmod +x "$T/bin/podman"
+
+H="$A/repos/rrepo"; mkdir -p "$H"
+G() { git -C "$H" -c user.name=t -c user.email=t@t -c commit.gpgsign=false "$@"; }
+git init -q -b main "$H"; echo base > "$H/README"; G add -A; G commit -qm base
+BASE="$(G rev-parse HEAD)"
+echo note > "$A/repos/rrepo.md"; echo "IMAGE=rrepo-image:1" > "$A/repos/rrepo.conf"
+printf '# tests\nTEST_CMD=make test && echo "done"\nTEST_TIMEOUT=60\n' > "$A/repos/rrepo.review"
+
+: > "$T/statuses"; : > "$T/podman-calls"; : > "$T/podman-tar"
+pcalls() { grep -c '^---$' "$T/podman-calls" || true; }
+res() { cat "$A/review/results/$1.result" 2>/dev/null || true; }
+expect() { [[ "$(res "$1")" == *"status=$2"* ]] || fail "$1: wanted status=$2, got: $(res "$1")"; }
+STAMP=1000
+# mkagent <task> <status> <commit-subject|-> <file>...: a sandbox agent whose branch adds the files
+mkagent() {
+  local task="$1" status="$2" subj="$3" f; shift 3
+  G checkout -q -b "agent/$task" "$BASE"
+  for f in "$@"; do mkdir -p "$H/$(dirname "$f")"; echo "$task" > "$H/$f"; done
+  [[ "$subj" != - ]] && { G add -A; G commit -qm "$subj"; }
+  G checkout -q main
+  printf 'MODE=sandbox\nREPO=%s\nBRANCH=agent/%s\nBASE=origin/main\nBASE_SHA=%s\nWORKTREE=/x\nSTARTED=1\n' "$H" "$task" "$BASE" > "$A/state/$task.env"
+  mkdir -p "$A/state/$task.d"; echo "done $STAMP" > "$A/state/$task.d/status"
+  echo "$task rrepo[sb] $status 1m x" >> "$T/statuses"
+}
+
+# --- the protected-path list must match agent-inbox's ---------------------------------------------
+[[ "$(grep -m1 '^PROTECTED_PATH_RE=' "$BIN")" == "$(grep -m1 '^PROTECTED_PATH_RE=' "$ROOT/bin/agent-inbox")" ]] \
+  || fail "PROTECTED_PATH_RE differs between agent-review and agent-inbox"
+pass "protected paths match agent-inbox"
+
+# --- passing tests -> a PR request ---------------------------------------------------------------------
+mkagent good gone 'Add the thing' src/a.py
+"$BIN" run
+expect good pr-requested
+[[ "$(pcalls)" == 1 ]] || fail "expected one test run, got $(pcalls)"
+grep -qx 'arg=--network=none' "$T/podman-calls" || fail "tests were not run without network"
+grep -qx 'arg=rrepo-image:1' "$T/podman-calls" || fail "image from repos/rrepo.conf not used"
+grep -qx 'arg=TEST_CMD=make test && echo "done"' "$T/podman-calls" || fail "TEST_CMD not passed as an env var"
+grep -qx 'arg=--cap-drop=ALL' "$T/podman-calls" || fail "sandbox flags missing"
+grep -q 'src/a.py' "$T/podman-tar" || fail "the branch was not streamed in as a tar"
+[[ -f "$A/review/logs/good.test.log" ]] && grep -q 'fake test output' "$A/review/logs/good.test.log" || fail "test log not kept"
+[[ -f "$A/inbox/requests/good.prreq" ]] || fail "no PR request submitted to agent-inbox"
+[[ "$(cat "$A/inbox/requests/good.pr.title")" == "Add the thing" ]] || fail "wrong PR title"
+body="$(cat "$A/inbox/requests/good.pr.body")"
+[[ "$body" == *"Tests passed"* && "$body" == *"rrepo-image:1"* && "$body" == *"draft"* && "$body" == *"src/a.py"* ]] || fail "PR body incomplete: $body"
+grep -q 'good pr-requested' "$A/review/log" || fail "no log line"
+pass "a done agent whose tests pass gets a PR request with a title, a body, and a kept test log"
+
+# --- idempotent; reviewed again only after it finishes again -----------------------------------------
+rm -f "$A/inbox/requests/good".*; "$BIN" run
+[[ "$(pcalls)" == 1 ]] || fail "re-ran tests for an agent already reviewed"
+pass "a finished agent is reviewed once"
+STAMP=2000; echo "done 2000" > "$A/state/good.d/status"; "$BIN" run
+[[ "$(pcalls)" == 2 ]] || fail "did not re-review after the agent finished again"
+pass "an agent that finishes again is reviewed again"
+
+# --- failing tests, timeout ---------------------------------------------------------------------------
+STAMP=1000
+mkagent bad gone 'Break it' src/b.py
+echo 1 > "$T/podman-rc"; "$BIN" run
+expect bad tests-failed
+[[ "$(res bad)" == *"exited 1"* ]] || fail "exit code not reported"
+[[ ! -e "$A/inbox/requests/bad.prreq" ]] || fail "a PR was requested for failing tests"
+pass "failing tests: flagged, no PR"
+rm -f "$T/podman-rc"
+printf 'TEST_CMD=sleep 99\nTEST_TIMEOUT=1\n' > "$A/repos/rrepo.review"
+mkagent slow gone 'Slow' src/s.py
+touch "$T/podman-sleep"; "$BIN" run; rm -f "$T/podman-sleep"
+expect slow tests-failed; [[ "$(res slow)" == *"timed out"* ]] || fail "timeout not reported: $(res slow)"
+[[ ! -e "$A/inbox/requests/slow.prreq" ]] || fail "a PR was requested after a timeout"
+pass "a timeout counts as a failure"
+printf 'TEST_CMD=make test\n' > "$A/repos/rrepo.review"
+
+# --- protected paths: not even run -------------------------------------------------------------------
+before="$(pcalls)"
+mkagent ci gone 'Edit CI' src/ok.py .github/workflows/ci.yml
+"$BIN" run
+expect ci manual-review
+[[ "$(pcalls)" == "$before" ]] || fail "tests ran on a branch that edits CI config"
+[[ ! -e "$A/inbox/requests/ci.prreq" ]] || fail "PR requested for a CI-config change"
+pass "a CI-config change is flagged for manual review without running its code"
+
+# --- no commits ----------------------------------------------------------------------------------------
+mkagent empty gone -
+"$BIN" run; expect empty no-commits
+pass "a finished agent with no commits is recorded, not tested"
+
+# --- not eligible: still working, repo not opted in, bad config, PR already open ----------------------
+before="$(pcalls)"
+mkagent busy working 'Busy' src/c.py
+mkagent opened gone 'Has PR' src/d.py; printf 'status=opened\nurl=https://github.com/o/r/pull/1\n' > "$A/inbox/results/opened.pr.result"
+mkagent pending gone 'Req pending' src/e.py; echo KIND=pr > "$A/inbox/requests/pending.prreq"
+"$BIN" run
+for t in busy opened pending; do [[ -z "$(res "$t")" ]] || fail "$t should have been skipped: $(res "$t")"; done
+[[ "$(pcalls)" == "$before" ]] || fail "tests ran for an ineligible agent"
+pass "working agents and tasks with a PR open or requested are skipped"
+
+mv "$A/repos/rrepo.review" "$T/rrepo.review"; mkagent noreview gone 'No opt-in' src/f.py; "$BIN" run
+[[ -z "$(res noreview)" && "$(pcalls)" == "$before" ]] || fail "a repo without repos/<repo>.review was reviewed"
+for bad in 'TEST_CMD=x\nEXTRA=1\n' 'TEST_TIMEOUT=60\n' 'TEST_CMD=x\nTEST_TIMEOUT=99999\n' 'TEST_CMD=x\nTEST_TIMEOUT=abc\n'; do
+  printf '%b' "$bad" > "$A/repos/rrepo.review"; "$BIN" run 2>/dev/null
+  [[ -z "$(res noreview)" && "$(pcalls)" == "$before" ]] || fail "invalid review config accepted: $bad"
+done
+ln -s "$T/rrepo.review" "$A/repos/rrepo.review.link"; rm -f "$A/repos/rrepo.review"; ln -s "$T/rrepo.review" "$A/repos/rrepo.review"; "$BIN" run
+[[ -z "$(res noreview)" && "$(pcalls)" == "$before" ]] || fail "symlinked review config accepted"
+rm -f "$A/repos/rrepo.review" "$A/repos/rrepo.review.link"; printf 'TEST_CMD=make test\n' > "$A/repos/rrepo.review"
+pass "repos without a valid, regular .review file are skipped"
+
+# --- agent-controlled text in the PR ------------------------------------------------------------------
+mkagent evil gone 'Ping @everyone `rm -rf` $(touch '"$T"'/pwned)' src/g.py
+"$BIN" run
+expect evil pr-requested
+title="$(cat "$A/inbox/requests/evil.pr.title")"
+[[ "$title" != *@* && "$title" != *'`'* ]] || fail "title kept @ or backticks: $title"
+commits="$(awk '/^Commits:/ { f = 1 } f { print } f && /^```$/ { if (++c == 2) exit }' "$A/inbox/requests/evil.pr.body")"
+[[ "$commits" == *"Ping"* && "$commits" != *@* && "$commits" != *'`rm'* ]] || fail "commit text kept @ or backticks: $commits"
+[[ ! -e "$T/pwned" ]] || fail "command substitution in a commit message ran"
+pass "@ and backticks are stripped from agent-written PR text, and nothing in it is executed"
+
+# --- per-pass limit and dry run ------------------------------------------------------------------------
+rm -rf "$A/review" "$A/inbox/requests"/* "$A/inbox/results"/*; : > "$T/statuses"; rm -f "$A/state"/*.env
+for i in 1 2 3; do mkagent "lim$i" gone "Work $i" "src/l$i.py"; done
+REVIEW_MAX=2 "$BIN" run
+n=0; for i in 1 2 3; do [[ -n "$(res "lim$i")" ]] && n=$((n + 1)); done
+[[ "$n" == 2 ]] || fail "expected 2 reviews in one pass, got $n"
+REVIEW_MAX=2 "$BIN" run
+for i in 1 2 3; do expect "lim$i" pr-requested; done
+pass "a pass reviews at most REVIEW_MAX agents; the rest wait for the next pass"
+rm -rf "$A/review"; before="$(pcalls)"
+out="$("$BIN" run -n)"
+[[ "$out" == *"would review lim1"* && "$(pcalls)" == "$before" && -z "$(res lim1)" ]] || fail "dry run did something: $out"
+pass "run -n lists what it would review and changes nothing"
+
+"$BIN" status | grep -q . || true
+echo "all agent-review tests passed"

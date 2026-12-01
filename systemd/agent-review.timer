@@ -1,0 +1,10 @@
+[Unit]
+Description=Review finished sandbox agents every 10 minutes
+
+[Timer]
+OnBootSec=10min
+OnUnitInactiveSec=10min
+Unit=agent-review.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,271 @@
+#!/usr/bin/env bash
+# agent-review: looks at finished sandbox agents on a schedule, runs the repo's tests on each agent's
+# branch, and asks agent-inbox to open a DRAFT PR when they pass. Everything else is flagged for you.
+#
+#   agent-review run [-n]     one pass over finished agents (systemd timer); -n lists what it would review
+#   agent-review status       the latest verdict for every reviewed agent
+#
+# Per finished agent, in order:
+#   1. skip it unless it is a sandbox agent on a repo that opted in to BOTH the inbox (repos/<repo>.conf)
+#      and review (repos/<repo>.review, below), and it has not been reviewed since it last finished
+#   2. import its branch (`agent diff`, a git bundle: plain data) and stop at `no-commits` if it has none
+#   3. `manual-review` if the diff touches CI or review config (same list as agent-inbox)
+#   4. run the repo's TEST_CMD on the branch in a throwaway container: no network, no credentials, nothing
+#      mounted but a scratch directory the branch is unpacked into (inside the container)
+#   5. `tests-failed` if it exits non-zero or times out; otherwise `pr-requested`: it submits a PR request
+#      to agent-inbox, which re-checks the agent and opens the draft PR with the host's gh login
+# Verdicts: results are in ~/agents/review/results/<task>.result, test output in review/logs/<task>.test.log,
+# and one line per verdict in review/log, which agent-notify turns into a ping for everything but pr-requested.
+#
+# Config, one file per repo, host-owned (an agent can never write it): ~/agents/repos/<repo>.review
+#   TEST_CMD=ctest --test-dir build        run with `bash -c` in the unpacked branch (cwd = its root); one line
+#   TEST_TIMEOUT=1800                      seconds, at most 7200 (default 1800)
+# TEST_CMD is deliberately NOT read from the branch: the branch is what is being judged. It runs in the
+# repo's inbox image (IMAGE= in repos/<repo>.conf), so the toolchain must already be baked into that image.
+#
+# What "tests pass" does and does not tell you: an agent can edit the tests it is judged by. The PR is a
+# draft, you read the diff before merging, and CI runs again on GitHub. This is a filter, not an approval.
+set -euo pipefail
+
+AGENTS_HOME="${AGENTS_HOME:-$HOME/agents}"
+STATE="$AGENTS_HOME/state"
+REPOS="$AGENTS_HOME/repos"
+INBOX="$AGENTS_HOME/inbox"
+REVIEW="$AGENTS_HOME/review"
+RESULTS="$REVIEW/results"
+LOGS="$REVIEW/logs"
+AGENT="${AGENT_BIN:-$HOME/.local/bin/agent}"
+INBOX_BIN="${INBOX_BIN:-$HOME/.local/bin/agent-inbox}"
+MAX_PER_PASS="${REVIEW_MAX:-2}"
+MAX_LOG=200000
+ERROR_RETRY_SECS=1800
+DEFAULT_TIMEOUT=1800
+MAX_TIMEOUT=7200
+NAME_RE='^[a-z0-9][a-z0-9-]{0,39}$'
+REPO_RE='^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$'
+IMAGE_RE='^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$'
+# Keep identical to agent-inbox (tests/review.sh checks that they match).
+PROTECTED_PATH_RE='^(\.github/|\.gitlab-ci|\.circleci/|\.buildkite/|\.azure-pipelines|azure-pipelines|Jenkinsfile|CODEOWNERS$|docs/CODEOWNERS$|\.gitmodules$)'
+# Same container limits as `agent new --sandbox`.
+SB_FLAGS=(--userns=keep-id:uid=1000,gid=1000 --cap-drop=ALL --security-opt=no-new-privileges
+          --memory="${AGENT_SANDBOX_MEM:-8g}" --cpus="${AGENT_SANDBOX_CPUS:-8}" --pids-limit=2048 --tz=local)
+
+die() { echo "agent-review: $*" >&2; exit 1; }
+
+# ---- results -------------------------------------------------------------------------------------
+
+result_field() {  # result_field <task> <key>
+  sed -n "s/^$2=//p" "$RESULTS/$1.result" 2>/dev/null | head -n 1 || true
+}
+
+record() {  # record <task> <status> <stamp> <head> <detail>
+  local task="$1" status="$2" stamp="$3" head="$4" detail="$5" tmp
+  detail="$(printf '%s' "$detail" | tr '\n\r' '  ' | tr -cd '[:print:]' | cut -c1-400)"
+  tmp="$(mktemp "$RESULTS/.result.XXXXXX")"
+  printf 'status=%s\ntime=%s\nstamp=%s\nhead=%s\ndetail=%s\n' "$status" "$(date '+%F %T')" "$stamp" "$head" "$detail" > "$tmp"
+  mv "$tmp" "$RESULTS/$task.result"
+  printf '%s %s %s: %s\n' "$(date '+%F %T')" "$task" "$status" "$detail" >> "$REVIEW/log"
+}
+
+# ---- host-owned config, parsed and never sourced ---------------------------------------------------
+
+read_conf_image() {  # same rules as agent-inbox: only IMAGE=<value>
+  local conf="$1" line image="isengard-agent"
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ -z "$line" || "$line" == \#* ]] && continue
+    if [[ "$line" =~ ^IMAGE=(.+)$ ]]; then image="${BASH_REMATCH[1]}"; else return 1; fi
+  done < "$conf"
+  [[ "$image" =~ $IMAGE_RE ]] || return 1
+  echo "$image"
+}
+
+# Reads TEST_CMD and TEST_TIMEOUT from repos/<repo>.review. Sets CFG_CMD and CFG_TIMEOUT; returns 1
+# (with CFG_ERR) if the file is missing or invalid. A missing file is "not opted in", not an error.
+read_review_conf() {
+  local f="$REPOS/$1.review" line v
+  CFG_CMD="" CFG_TIMEOUT="$DEFAULT_TIMEOUT" CFG_ERR=""
+  [[ -f "$f" && ! -L "$f" ]] || return 1
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ -z "$line" || "$line" == \#* ]] && continue
+    if [[ "$line" =~ ^TEST_CMD=(.+)$ ]]; then
+      CFG_CMD="${BASH_REMATCH[1]}"
+      (( ${#CFG_CMD} <= 1000 )) || { CFG_ERR="TEST_CMD is over 1000 characters"; return 1; }
+    elif [[ "$line" =~ ^TEST_TIMEOUT=([0-9]{1,5})$ ]]; then
+      v="${BASH_REMATCH[1]}"
+      (( v >= 1 && v <= MAX_TIMEOUT )) || { CFG_ERR="TEST_TIMEOUT must be 1 to $MAX_TIMEOUT"; return 1; }
+      CFG_TIMEOUT="$v"
+    else
+      CFG_ERR="only TEST_CMD= and TEST_TIMEOUT= are allowed (bad line: ${line:0:60})"; return 1
+    fi
+  done < "$f"
+  [[ -n "$CFG_CMD" ]] || { CFG_ERR="no TEST_CMD"; return 1; }
+}
+
+# Reads MODE, REPO, BRANCH and BASE_SHA from state/<task>.env without sourcing it (the same checks as
+# agent-inbox). Sets ST_* on success; on failure returns 1.
+read_state() {
+  local task="$1" f="$STATE/$1.env" line name
+  ST_MODE="" ST_REPO="" ST_BRANCH="" ST_BASE_SHA="" ST_NAME=""
+  [[ -f "$f" && ! -L "$f" ]] || return 1
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ "$line" =~ ^(MODE|REPO|BRANCH|BASE_SHA)=([A-Za-z0-9_./-]+)$ ]] || continue
+    case "${BASH_REMATCH[1]}" in
+      MODE) ST_MODE="${BASH_REMATCH[2]}" ;;
+      REPO) ST_REPO="${BASH_REMATCH[2]}" ;;
+      BRANCH) ST_BRANCH="${BASH_REMATCH[2]}" ;;
+      BASE_SHA) ST_BASE_SHA="${BASH_REMATCH[2]}" ;;
+    esac
+  done < "$f"
+  [[ "$ST_MODE" == sandbox && "$ST_BRANCH" == "agent/$task" && "$ST_BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || return 1
+  [[ "$ST_REPO" == "$REPOS/"* ]] || return 1
+  name="${ST_REPO#"$REPOS"/}"
+  [[ "$name" =~ $REPO_RE ]] || return 1
+  [[ -f "$REPOS/$name.conf" && ! -L "$REPOS/$name.conf" && -d "$ST_REPO/.git" ]] || return 1
+  ST_NAME="$name"
+}
+
+# ---- finished agents --------------------------------------------------------------------------------
+
+# Prints "<task> <stamp>" for each agent that is done. Once an agent's tmux session is gone, `agent ls`
+# says "gone", so fall back to the status file its hook wrote ("done <epoch>"). That file is
+# agent-writable: it can only decide whether we look at a branch (and when we look again), never what
+# the review concludes, and the stamp is only a key for "have I reviewed this finish already".
+done_agents() {
+  local name status _rest sf word="" ts=""
+  while read -r name _ status _rest; do
+    [[ "$name" =~ $NAME_RE ]] || continue
+    sf="$STATE/$name.d/status"; word="" ts=""
+    if [[ -f "$sf" && ! -L "$sf" ]]; then IFS=' ' read -r word ts < "$sf" || true; fi
+    [[ "$status" == gone && "$word" == done ]] && status=done
+    [[ "$status" == done ]] || continue
+    [[ "$ts" =~ ^[0-9]+$ ]] || ts=0
+    printf '%s %s\n' "$name" "$ts"
+  done < <("$AGENT" ls 2>/dev/null | awk 'NR > 1 { print $1, $2, $3 }')
+}
+
+# ---- tests --------------------------------------------------------------------------------------------
+
+# Unpacks the branch inside a throwaway container and runs the test command there. Sets TEST_RC
+# (124 = timed out). Output (the last MAX_LOG bytes) goes to $1.
+run_tests() {  # run_tests <log> <task> <image> <cmd> <timeout>
+  local log="$1" task="$2" image="$3" cmd="$4" secs="$5" work cname="review-$2" rcs
+  work="$(mktemp -d "$REVIEW/work.XXXXXX")"
+  podman rm -f "$cname" >/dev/null 2>&1 || true
+  set +e
+  git -C "$ST_REPO" archive --format=tar "refs/heads/$ST_BRANCH" \
+    | timeout --kill-after=30 "$secs" podman run -i --rm --name "$cname" --network=none \
+        --security-opt=label=disable "${SB_FLAGS[@]}" -e "TEST_CMD=$cmd" -v "$work:/work" -w /work "$image" \
+        bash -c 'tar -xf - -C /work && exec bash -c "$TEST_CMD"' 2>&1 \
+    | tail -c "$MAX_LOG" > "$log"
+  rcs=("${PIPESTATUS[@]}")
+  set -e
+  podman rm -f "$cname" >/dev/null 2>&1 || true
+  rm -rf -- "$work"
+  if (( rcs[0] != 0 && rcs[1] == 0 )); then TEST_RC=125; echo "(git archive failed)" >> "$log"; else TEST_RC="${rcs[1]}"; fi
+}
+
+# Builds the PR title and body files for a branch that passed. The commit messages are written by an
+# agent, so: no @ (it would ping people), and the quoted text sits in code fences with backticks removed.
+write_pr_text() {  # write_pr_text <title-file> <body-file> <task> <head> <image> <cmd>
+  local tf="$1" bf="$2" task="$3" head="$4" image="$5" cmd="$6" title
+  title="$(LC_ALL=C git -C "$ST_REPO" log --reverse --format=%s "$ST_BASE_SHA..$head" | head -n 1 \
+           | tr -d '@`' | tr -cd '[:print:]' | cut -c1-200)" || true
+  [[ -n "${title// /}" ]] || title="agent $task"
+  printf '%s\n' "$title" > "$tf"
+  {
+    printf 'Opened automatically by agent-review for agent `%s` after its tests passed. It is a draft: read the diff before merging.\n\n' "$task"
+    printf 'Tests passed on `%s` in a network-less container (image `%s`): `%s`\n\n' "${head:0:12}" "$image" "$(printf '%s' "$cmd" | tr -d '`')"
+    printf 'Commits:\n```\n'
+    LC_ALL=C git -C "$ST_REPO" log --reverse --format='%h %s' "$ST_BASE_SHA..$head" | head -n 20 | tr -d '@`' | tr -cd '[:print:]\n' | cut -c1-200 || true
+    printf '```\n\nDiffstat:\n```\n'
+    LC_ALL=C git -C "$ST_REPO" -c core.quotepath=off diff --no-ext-diff --no-textconv --no-color --stat "$ST_BASE_SHA" "$head" | head -n 40 | tr -d '@`' | tr -cd '[:print:]\n' | cut -c1-200 || true
+    printf '```\n'
+  } > "$bf"
+}
+
+# ---- one agent --------------------------------------------------------------------------------------------
+
+# Returns 1 if the agent was skipped (not ours, already reviewed), 0 if it was reviewed and a verdict recorded.
+review_one() {
+  local task="$1" stamp="$2" image prior_stamp prior_status prior_time head n bad p tf bf out rc
+  read_state "$task" || return 1
+  read_review_conf "$ST_NAME" || { [[ -n "$CFG_ERR" ]] && echo "agent-review: repos/$ST_NAME.review: $CFG_ERR" >&2; return 1; }
+  image="$(read_conf_image "$REPOS/$ST_NAME.conf")" || return 1
+  prior_stamp="$(result_field "$task" stamp)"; prior_status="$(result_field "$task" status)"
+  if [[ "$prior_stamp" == "$stamp" ]]; then
+    if [[ "$prior_status" != error ]]; then return 1; fi
+    prior_time="$(stat -c %Y "$RESULTS/$task.result" 2>/dev/null || echo 0)"
+    (( $(date +%s) - prior_time >= ERROR_RETRY_SECS )) || return 1
+  fi
+  # A PR is already requested or open for this task: nothing to review.
+  [[ ! -e "$INBOX/requests/$task.prreq" ]] || return 1
+  if grep -qx 'status=opened' "$INBOX/results/$task.pr.result" 2>/dev/null; then return 1; fi
+
+  rc=0; timeout 300 "$AGENT" diff "$task" >/dev/null 2>&1 || rc=$?
+  head="$(git -C "$ST_REPO" rev-parse --verify -q "refs/heads/$ST_BRANCH^{commit}" 2>/dev/null || true)"
+  n=0; [[ -n "$head" ]] && n="$(git -C "$ST_REPO" rev-list --count "$ST_BASE_SHA..$head" 2>/dev/null || echo 0)"
+  if (( n == 0 )); then record "$task" no-commits "$stamp" "" "finished with no commits on $ST_BRANCH (agent diff exited $rc)"; return 0; fi
+
+  bad=""
+  while IFS= read -r -d '' p; do
+    if [[ "$p" =~ $PROTECTED_PATH_RE ]]; then bad+="$p "; fi
+  done < <(git -C "$ST_REPO" -c core.quotepath=off diff --no-renames --name-only -z "$ST_BASE_SHA" "$head")
+  if [[ -n "$bad" ]]; then
+    record "$task" manual-review "$stamp" "$head" "changes CI or review config (${bad% }); not run: read the diff, then: agent pr $task --draft"
+    return 0
+  fi
+
+  command -v podman >/dev/null || { record "$task" error "$stamp" "$head" "podman not found"; return 0; }
+  TEST_RC=0
+  run_tests "$LOGS/$task.test.log" "$task" "$image" "$CFG_CMD" "$CFG_TIMEOUT"
+  if (( TEST_RC == 124 || TEST_RC == 137 )); then
+    record "$task" tests-failed "$stamp" "$head" "tests timed out after ${CFG_TIMEOUT}s; log: $LOGS/$task.test.log"; return 0
+  elif (( TEST_RC != 0 )); then
+    record "$task" tests-failed "$stamp" "$head" "tests exited $TEST_RC; log: $LOGS/$task.test.log"; return 0
+  fi
+
+  tf="$(mktemp "$REVIEW/.title.XXXXXX")"; bf="$(mktemp "$REVIEW/.body.XXXXXX")"
+  write_pr_text "$tf" "$bf" "$task" "$head" "$image" "$CFG_CMD"
+  if out="$("$INBOX_BIN" pr "$task" "$tf" "$bf" 2>&1)"; then
+    record "$task" pr-requested "$stamp" "$head" "tests passed; draft PR requested from agent-inbox"
+  else
+    record "$task" error "$stamp" "$head" "tests passed but agent-inbox pr failed: $out"
+  fi
+  rm -f "$tf" "$bf"
+  return 0
+}
+
+cmd_run() {
+  local dry=0 task stamp reviewed=0
+  [[ "${1:-}" == -n ]] && dry=1
+  [[ -d "$STATE" ]] || die "no agents directory at $STATE"
+  mkdir -p "$RESULTS" "$LOGS"
+  exec 9> "$REVIEW/.lock"
+  flock -n 9 || exit 0
+  while read -r task stamp; do
+    if (( dry )); then
+      read_state "$task" && read_review_conf "$ST_NAME" || continue
+      [[ "$(result_field "$task" stamp)" == "$stamp" ]] && continue
+      echo "would review $task ($ST_NAME): $CFG_CMD"
+      continue
+    fi
+    (( reviewed < MAX_PER_PASS )) || break
+    if review_one "$task" "$stamp"; then reviewed=$((reviewed + 1)); fi
+  done < <(done_agents)
+  rm -rf -- "$REVIEW"/work.* 2>/dev/null || true
+}
+
+cmd_status() {
+  local f task
+  shopt -s nullglob
+  for f in "$RESULTS"/*.result; do
+    task="$(basename "$f" .result)"
+    printf '%-24s %-14s %s  %s\n' "$task" "$(result_field "$task" status)" "$(result_field "$task" time)" "$(result_field "$task" detail)"
+  done
+}
+
+case "${1:-}" in
+  run) shift; cmd_run "$@" ;;
+  status) cmd_status ;;
+  *) die "usage: agent-review run [-n] | status" ;;
+esac

@@ -54,6 +54,7 @@ card B2-opt.md    'id: b2' 'name: b2-opt' 'repo: other' 'deps: []' 'kind: option
 card B3-blk.md    'id: b3' 'name: b3-blk' 'repo: other' 'deps: [b1]' 'kind: blocked'
 card B4-gate.md   'id: b4' 'name: b4-gate' 'repo: other' 'deps: []' 'kind: human'
 card B5-after.md  'id: b5' 'name: b5-after' 'repo: other' 'deps: [b4, zz]' 'kind: agent'
+card D1-claimedfail.md 'id: d1' 'name: d1-claimedfail' 'repo: work' 'deps: []' 'kind: optional'
 card C1-badname.md 'id: c1' 'name: wrong-prefix' 'repo: work' 'deps: []' 'kind: agent'
 git -C "$T/src" add -A; git -C "$T/src" commit -qm cards
 git -C "$T/src" push -q "$T/origin.git" main
@@ -136,6 +137,17 @@ REPO=other prs "MERGED agent/b1-other-2"
 board
 [[ "$(state b1)" == merged ]] || fail "a merged retry branch counts for the task"
 pass "failed tasks wait for --retry, which uses a fresh name; a merged retry counts"
+
+# A launch that failed leaves its request in claimed/ for good; it must read as failed (and be retryable),
+# not as running. Still in flight (no result yet) it must read as running.
+: > "$A/inbox/claimed/d1-claimedfail.env"; : > "$A/inbox/claimed/d1-claimedfail.prompt"
+board; [[ "$(state d1)" == running ]] || fail "a claimed request with no result yet is running, got $(state d1)"
+printf 'status=failed\ndetail=agent new exited 1: command too long\n' > "$A/inbox/results/d1-claimedfail.result"
+board; [[ "$(state d1)" == failed ]] || fail "a claimed request whose launch failed must read as failed, got $(state d1)"
+NEXT_NO_FETCH=1 NEXT_MAX=9 "$NEXT" --retry d1 plan > "$T/out" 2>&1
+[[ -f "$A/inbox/requests/d1-claimedfail-2.env" ]] || fail "--retry should resubmit a failed claimed launch: $(cat "$T/out")"
+rm -f "$A/inbox/requests/d1-claimedfail-2".* "$A/inbox/claimed/d1-claimedfail".* "$A/inbox/results/d1-claimedfail.result"
+pass "a failed launch left in claimed/ reads as failed and can be retried"
 
 # gh failure: never dispatch on unknown PR state.
 rm -f "$A/inbox/requests/"*; rm -f "$A/inbox/results/a2-second.result"

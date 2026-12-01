@@ -100,6 +100,21 @@ grep -q '^launch-failed|Launch failed: launch-b|' "$GOT" || fail "launch failed"
 [[ "$(n)" == 5 ]] || fail "launched, diff results and bad names must not notify: $(cat "$GOT")"
 pass "inbox outcomes: PR opened (with URL), failed, refused, needs review, and failed launches; not routine ones"
 
+# --- agent-review verdicts ------------------------------------------------------------------------
+mkdir -p "$A/review"
+{ echo '2026-11-27 12:00:00 rv-a pr-requested: tests passed; draft PR requested from agent-inbox'
+  echo '2026-11-27 12:00:01 rv-b tests-failed: tests exited 2; log: /x/rv-b.test.log'
+  echo '2026-11-27 12:00:02 rv-c manual-review: changes CI or review config (.github/workflows/ci.yml)'
+  echo '2026-11-27 12:00:03 rv-d error: podman not found'
+  echo '2026-11-27 12:00:04 rv-e no-commits: finished with no commits'
+  echo '2026-11-27 12:00:05 Bad_Name tests-failed: x'; } >> "$A/review/log"
+: > "$GOT"; rm -f "$T"/ns/last.*; once
+grep -q '^review-failed|Tests failed: rv-b|tests exited 2' "$GOT" || fail "review tests-failed: $(cat "$GOT")"
+grep -q '^pr-review|Needs your review: rv-c|' "$GOT" || fail "review manual-review"
+grep -q '^review-failed|Review error: rv-d|podman not found$' "$GOT" || fail "review error"
+[[ "$(n)" == 3 ]] || fail "pr-requested, no-commits and bad names must not notify: $(cat "$GOT")"
+pass "review verdicts: tests failed, needs review and errors notify; pr-requested and no-commits do not"
+
 # --- stuck agents ------------------------------------------------------------------------------
 mkagent s1; echo "working 1" > "$A/state/s1.d/status"
 mkagent s2; echo "working $(date +%s)" > "$A/state/s2.d/status"
