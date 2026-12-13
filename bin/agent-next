@@ -160,6 +160,11 @@ Rules:
 - Commit your work on your branch in small, clear commits. You have no git credentials: do not push,
   do not open pull requests, never touch the default branch. Commit and stop.
 - Other repos are not mounted. If the card tells you to look at one, clone it read-only into /tmp.
+- Before your final message, record how it went: run echo WORD > /agent-state/outcome, where WORD is
+  'complete' (every Acceptance criterion not marked 🧑 is met and every Verify command you could run
+  passed), 'partial' (some work is committed but a criterion is unmet or a check fails) or 'blocked' (you
+  could not make progress). Be honest: only 'complete' is tested and turned into a draft PR. Anything else
+  goes to a person, which is the right place for work that isn't finished.
 - Finish with one message containing: a short summary; the card's Acceptance criteria as a checklist
   (mark items with 🧑 as left for a person); the Verify commands you ran and their results; any
   change to a Hand-off contract; and Follow-ups.

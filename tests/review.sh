@@ -35,6 +35,7 @@ cat > "$T/bin/podman" <<EOF
 { for a in "\$@"; do echo "arg=\$a"; done; echo ---; } >> "$T/podman-calls"
 tar -t >> "$T/podman-tar" 2>/dev/null
 echo "fake test output"
+[[ -e "$T/podman-out" ]] && cat "$T/podman-out"
 [[ -e "$T/podman-sleep" ]] && exec sleep 5
 exit "\$(cat "$T/podman-rc" 2>/dev/null || echo 0)"
 EOF
@@ -111,6 +112,58 @@ expect slow tests-failed; [[ "$(res slow)" == *"timed out"* ]] || fail "timeout 
 [[ ! -e "$A/inbox/requests/slow.prreq" ]] || fail "a PR was requested after a timeout"
 pass "a timeout counts as a failure"
 printf 'TEST_CMD=make test\n' > "$A/repos/rrepo.review"
+
+# --- failures that are the environment's fault, not the branch's: error (retried), not tests-failed ------
+for sig in 'error: building zlib:x64-linux failed' 'curl: Could not resolve hostname' 'vcpkg install failed.  See logs'; do
+  echo "$sig" > "$T/podman-out"
+  [[ "$sig" == *zlib* ]] && echo 'Could not resolve host: github.com' >> "$T/podman-out"
+  rm -f "$A/review/results/infra.result"; mkagent infra gone 'Infra' src/i.py 2>/dev/null || true
+  echo 1 > "$T/podman-rc"; "$BIN" run
+  if [[ "$sig" == *zlib* || "$sig" == *resolve* || "$sig" == *vcpkg* ]]; then
+    expect infra error; [[ "$(res infra)" == *"says nothing about the branch"* ]] || fail "infra detail: $(res infra)"
+  fi
+  G branch -q -D agent/infra; : > "$T/statuses"
+done
+[[ ! -e "$A/inbox/requests/infra.prreq" ]] || fail "a PR was requested for an infra failure"
+echo 125 > "$T/podman-rc"; rm -f "$T/podman-out"; mkagent infra2 gone 'Podman broke' src/i2.py; "$BIN" run
+expect infra2 error; [[ "$(res infra2)" == *"could not start (exit 125)"* ]] || fail "podman 125: $(res infra2)"
+echo 1 > "$T/podman-rc"; mkagent realfail gone 'Real failure' src/rf.py; "$BIN" run
+expect realfail tests-failed
+rm -f "$T/podman-rc" "$T/podman-out"
+pass "an environment failure (no network for vcpkg, podman error) is an error to retry, a real failure is tests-failed"
+
+# --- the agent's own account of how it went: only 'complete' is tested --------------------------------
+# outcome <task> <word|-> [prompt-has-marker]: write the claimed prompt (host side) and the agent's outcome file
+outcome() {
+  local t="$1" w="$2" marked="${3:-yes}"
+  if [[ "$marked" == yes ]]; then echo "do the thing; write the outcome to /agent-state/outcome" > "$A/inbox/claimed/$t.prompt"
+  else echo "do the thing" > "$A/inbox/claimed/$t.prompt"; fi
+  [[ "$w" == - ]] || { echo "$w" > "$A/state/$t.d/outcome"; touch -d '@2000000000' "$A/state/$t.d/outcome"; }
+}
+before="$(pcalls)"
+mkagent oc-ok gone 'Finished' src/o1.py;      outcome oc-ok complete
+mkagent oc-part gone 'Half done' src/o2.py;   outcome oc-part partial
+mkagent oc-block gone 'Stuck' src/o3.py;      outcome oc-block blocked
+mkagent oc-none gone 'Silent' src/o4.py;      outcome oc-none -
+mkagent oc-junk gone 'Junk' src/o5.py;        outcome oc-junk 'complete, honest' 
+mkagent oc-old gone 'Stale' src/o6.py;        outcome oc-old complete; touch -d '@0' "$A/state/oc-old.d/outcome"
+mkagent oc-link gone 'Link' src/o7.py;        outcome oc-link -; echo complete > "$T/elsewhere"; ln -s "$T/elsewhere" "$A/state/oc-link.d/outcome"
+mkagent oc-legacy gone 'No marker' src/o8.py; outcome oc-legacy - no
+"$BIN" run; "$BIN" run; "$BIN" run; "$BIN" run
+expect oc-ok pr-requested
+expect oc-part incomplete; [[ "$(res oc-part)" == *"reported 'partial'"* ]] || fail "partial detail: $(res oc-part)"
+expect oc-block incomplete; [[ "$(res oc-block)" == *"reported 'blocked'"* ]] || fail "blocked detail"
+for t in oc-none oc-junk oc-old oc-link; do expect "$t" no-outcome; done
+expect oc-legacy pr-requested
+for t in oc-part oc-block oc-none oc-junk oc-old oc-link; do
+  [[ ! -e "$A/inbox/requests/$t.prreq" ]] || fail "$t: a PR was requested without a complete outcome"
+done
+[[ "$(pcalls)" == "$((before + 2))" ]] || fail "tests should run only for oc-ok and oc-legacy (ran $(( $(pcalls) - before )))"
+pass "only an agent that reports complete is tested; partial, blocked, missing, stale or odd outcomes go to a person"
+# the way out: you decide, write the outcome yourself, clear the verdict
+echo complete > "$A/state/oc-part.d/outcome"; rm -f "$A/review/results/oc-part.result"; "$BIN" run
+expect oc-part pr-requested
+pass "a person can override an incomplete verdict"
 
 # --- protected paths: not even run -------------------------------------------------------------------
 before="$(pcalls)"

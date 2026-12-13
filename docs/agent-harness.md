@@ -367,7 +367,22 @@ Verdicts (`review/results/<task>.result`, one line each in `review/log`, test ou
 | `tests-failed` | Non-zero exit or timeout; no PR | yes |
 | `manual-review` | The diff touches CI or review config; its code is not run | yes |
 | `no-commits` | The agent finished without committing anything | no |
-| `error` | Something on the host failed (podman missing, `agent-inbox pr` refused); retried after 30 minutes | yes |
+| `incomplete` | The agent wrote `partial` or `blocked` to `/agent-state/outcome`; its code is not run, no PR | yes |
+| `no-outcome` | The agent was asked for an outcome and wrote none (or a stale or unreadable one); not run, no PR | yes |
+| `error` | The tests could not run (podman missing, no network for vcpkg because the image is stale, image missing) or `agent-inbox pr` refused; retried after 30 minutes | yes |
+
+**Outcome report.** `agent-next` tells every agent to run `echo complete|partial|blocked > /agent-state/outcome` before its
+final message. The stop hook only says the agent stopped talking, not that it succeeded, so without this a
+half-finished branch whose tests happen to pass would get a draft PR. Review requires `complete` when the launch
+prompt (the host-owned copy in `inbox/claimed/`) contains `/agent-state/outcome`; agents launched by hand, or before
+this existed, are not asked and are reviewed as before. The agent writes the file, so it is a filter and not proof,
+and the draft PR and CI still stand behind it. To send an `incomplete` or `no-outcome` agent through anyway, after
+reading its last message with `agent peek <task>`: `echo complete > ~/agents/state/<task>.d/outcome; rm ~/agents/review/results/<task>.result`.
+
+**Infra errors.** A test run that fails because the container cannot start the command, or the log shows a name-resolution,
+`vcpkg install failed`, missing-image or out-of-space error, is recorded as `error`, not `tests-failed`. The container
+has no network and the vcpkg cache is baked into the image, so a `vcpkg.json` change needs the image rebuilt first. An
+`error` is retried every 30 minutes and pings each time until it is fixed.
 
 Each finish is reviewed once, keyed on the `done <epoch>` stamp the agent's hook writes. An agent that is resumed
 and finishes again is reviewed again. A pass reviews at most `REVIEW_MAX` (default 2) agents.
