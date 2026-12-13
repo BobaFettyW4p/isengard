@@ -350,7 +350,7 @@ cmd_run() {
   [[ -d "$REQ" ]] || die "no inbox at $REQ (run scripts/install-inbox.sh)"
   mkdir -p "$CLAIMED" "$RESULTS"
   exec 9> "$INBOX/.lock"
-  flock -n 9 || exit 0
+  flock -n 9 || { log "lock held by another process; skipping this run"; exit 0; }
   shopt -s nullglob
   local envf task out rc wrapper=()
   [[ -n "$WRAPPER" ]] && read -r -a wrapper <<< "$WRAPPER"
@@ -375,7 +375,7 @@ cmd_run() {
     fi
     rc=0
     out="$(env AGENT_IMAGE="$IMAGE_NAME" "${wrapper[@]}" timeout 300 "$AGENT" new --sandbox \
-            --file "$CLAIMED/$task.prompt" "$REPO_NAME" "$task" 2>&1)" || rc=$?
+            --file "$CLAIMED/$task.prompt" "$REPO_NAME" "$task" 2>&1 9>&-)" || rc=$?
     if (( rc == 0 )); then
       write_result "$task" launched "repo=$REPO_NAME image=$IMAGE_NAME; watch with: agent peek $task"
     else
