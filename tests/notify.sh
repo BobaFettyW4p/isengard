@@ -175,4 +175,79 @@ done
 rm -f "$T/conf"; "$BIN" once || fail "a missing config must be fine (log only)"
 pass "bad config is refused and never executed; no config means log only"
 
+# --- CI on the PRs the inbox opened ---------------------------------------------------------------------
+# A fake `gh`: pr view, pr checks and run view answer from files, and every call is counted.
+printf 'NOTIFY_CMD=%s\n' "$T/sink" > "$T/conf"; rm -f "$A"/inbox/results/*.pr.result; rm -f "$T"/ns/ci.*
+export AGENT_NOTIFY_CI_INTERVAL=0 AGENT_NOTIFY_CI_DIR="$T/ci"
+GHCALLS="$T/gh-calls"; : > "$GHCALLS"
+cat > "$T/bin/gh" <<GHEOF
+#!/usr/bin/env bash
+echo "\$1 \$2" >> "$GHCALLS"
+case "\$1 \$2" in
+  "pr view") cat "$T/gh-view" ;;
+  "pr checks") cat "$T/gh-checks"; exit 8 ;;
+  "run view") cat "$T/gh-log" ;;
+esac
+GHEOF
+chmod +x "$T/bin/gh"
+ghn() { grep -c "^$1" "$GHCALLS" || true; }
+view() { printf '{"state":"%s","headRefOid":"%s"}\n' "$1" "$2" > "$T/gh-view"; }
+SHA1=1111111111111111111111111111111111111111; SHA2=2222222222222222222222222222222222222222
+U=https://github.com/o/r/pull/7
+printf 'status=opened\nurl=%s\n' "$U" > "$A/inbox/results/cinew.pr.result"
+printf 'status=opened\nurl=%s\n' "https://evil.example/o/r/pull/7" > "$A/inbox/results/cibad.pr.result"
+printf 'status=failed\ndetail=x\n' > "$A/inbox/results/cifailed.pr.result"
+reset() { : > "$GOT"; rm -f "$T"/ns/last.*; }
+
+view OPEN $SHA1
+echo '[{"name":"build-test (clang-18)","bucket":"pass","link":"x"},{"name":"asan","bucket":"pending","link":"x"}]' > "$T/gh-checks"
+reset; once
+[[ "$(n)" == 0 ]] || fail "notified while a check was still running: $(cat "$GOT")"
+[[ "$(ghn 'pr view')" -ge 1 ]] || fail "the fake gh was never called"
+pass "CI: nothing is said while checks are still running"
+
+printf '%s\n' '[{"name":"build-test (clang-18)","bucket":"fail","link":"https://github.com/o/r/actions/runs/9/job/55"},{"name":"format","bucket":"pass","link":"y"}]' > "$T/gh-checks"
+J=$'build-test (clang-18)\tConfigure\t'
+printf '%s\n' "${J}2026-12-13T22:34:58.9Z -- Running vcpkg install - done" "${J}2026-12-13T22:34:59.4Z CMake Error at tests/CMakeLists.txt:24 (add_dependencies):" "${J}2026-12-13T22:34:59.4Z   The dependency target \"dantes-bt\" of target \"dantes_tests\" does not exist." "${J}2026-12-13T22:34:59.4Z CMake Generate step failed." $'ESC\x1b[31mred' > "$T/gh-log"
+reset; once
+[[ "$(n)" == 1 ]] || fail "expected one CI failure ping: $(cat "$GOT")"
+grep -q '^ci-failed|CI failed: cinew|build-test (clang-18) | ' "$GOT" || fail "failure ping: $(cat "$GOT")"
+grep -q 'The dependency target "dantes-bt"' "$GOT" || fail "the error message (the line after the 'CMake Error at ...:' header) should be in the ping: $(cat "$GOT")"
+! grep -q '2026-12-13T22' "$GOT" || fail "the timestamp prefix was not stripped from the ping: $(cat "$GOT")"
+[[ "$(wc -c < "$GOT")" -lt 220 ]] || fail "ping is too long for a phone: $(cat "$GOT")"
+grep -q "$T/ci/cinew.log" "$GOT" || fail "the ping does not say where the log is"
+grep -q 'dantes-bt' "$T/ci/cinew.log" && grep -q 'Generate step failed' "$T/ci/cinew.log" || fail "log not saved: $(cat "$T/ci/cinew.log")"
+grep -q $'\x1b' "$T/ci/cinew.log" && fail "control characters were kept in the saved log"
+grep -qx 'verdict=fail' "$T/ci/cinew.status" || fail "status file: $(cat "$T/ci/cinew.status")"
+pass "CI: a failed PR gets one ping with the job, the first error and the saved log; the log is cleaned"
+
+reset; once; once
+[[ "$(n)" == 0 ]] || fail "the same failure on the same commit was reported again"
+pass "CI: the same failing commit is not reported twice"
+
+view OPEN $SHA2; reset; once
+[[ "$(n)" == 1 ]] && grep -q '^ci-failed|' "$GOT" || fail "a new failing commit should be reported: $(cat "$GOT")"
+pass "CI: a new commit that still fails is reported again"
+
+echo '[{"name":"build-test (clang-18)","bucket":"pass","link":"x"},{"name":"format","bucket":"skipping","link":"y"}]' > "$T/gh-checks"
+reset; once
+grep -q '^ci-passed|CI green: cinew|' "$GOT" || fail "green not reported: $(cat "$GOT")"
+[[ ! -e "$T/ci/cinew.log" ]] || fail "a stale failure log was kept after CI went green"
+pass "CI: when every check passes you get one ping, and the old failure log is removed"
+
+view MERGED $SHA2; reset; once
+before="$(ghn 'pr view')"; once; once
+[[ "$(n)" == 0 && "$(ghn 'pr view')" == "$before" ]] || fail "a merged PR was polled again (view calls $before -> $(ghn 'pr view'))"
+pass "CI: a merged or closed PR stops being polled"
+
+# only valid GitHub PR URLs from a PR the inbox actually opened; never asks gh about anything else
+grep -q 'evil' "$GHCALLS" && fail "gh was called for a bad URL"
+pass "CI: bad URLs and PRs that failed to open are ignored"
+
+# rate limit: with a real interval the later passes do not call gh again
+export AGENT_NOTIFY_CI_INTERVAL=3600; rm -f "$T"/ns/ci.last "$T"/ns/ci.*.closed "$T"/ns/ci.cinew; : > "$GHCALLS"; view OPEN $SHA1
+once; c1="$(ghn 'pr view')"; once; once
+[[ "$c1" -ge 1 && "$(ghn 'pr view')" == "$c1" ]] || fail "CI polling ignored CI_INTERVAL ($c1 -> $(ghn 'pr view'))"
+pass "CI: polling GitHub is rate-limited to CI_INTERVAL"
+
 echo "all notify tests passed"

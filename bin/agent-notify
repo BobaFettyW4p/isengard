@@ -14,6 +14,10 @@
 #   ~/agents/review/log              agent-review verdicts: tests failed, needs manual review, error (not pr-requested:
 #                                    the inbox reports the PR itself)
 #   ~/agents/state/<task>.d/status   "working <epoch>": no change for STALL_MINUTES means it may be stuck
+#   ~/agents/inbox/results/<task>.pr.result   PRs the inbox opened: their GitHub checks are polled with `gh`
+#                                    every CI_INTERVAL seconds (default 120), and once per head commit you get one
+#                                    ping when they all finish: failed (with the failing log saved to
+#                                    ~/agents/ci/<task>.log) or green. Needs `gh` (with your login) and `jq`.
 #
 # Config: ~/.config/agent-notify.conf (KEY=value lines, parsed with a regex, never sourced):
 #   NTFY_URL=https://ntfy.example/your-secret-topic    POST each notification there (ntfy protocol)
@@ -36,6 +40,11 @@ CONF="${AGENT_NOTIFY_CONF:-$HOME/.config/agent-notify.conf}"
 NSTATE="${AGENT_NOTIFY_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/agent-notify}"
 LOGFILE="${AGENT_NOTIFY_LOG:-$AGENTS_HOME/notify.log}"
 INTERVAL="${AGENT_NOTIFY_INTERVAL:-5}"
+CI_INTERVAL="${AGENT_NOTIFY_CI_INTERVAL:-120}"
+CI_DIR="${AGENT_NOTIFY_CI_DIR:-$AGENTS_HOME/ci}"
+CI_MAX_PRS=15
+CI_LOG_LINES=80
+TAB=$'\t'
 MAX_PER_PASS=5
 DEDUP_SECS=30
 NAME_RE='^[a-z0-9][a-z0-9-]{0,39}$'
@@ -71,7 +80,7 @@ deliver() {  # deliver <kind> <title> <body>: the channel, then the log
   local kind="$1" title body prio=default
   title="$(clean "$2" 80)"; body="$(clean "$3")"
   printf '%s %s | %s | %s\n' "$(date '+%F %T')" "$kind" "$title" "$body" >> "$LOGFILE"
-  [[ "$kind" == needs-you || "$kind" == stuck || "$kind" == pr-failed || "$kind" == pr-review || "$kind" == review-failed ]] && prio=high
+  [[ "$kind" == needs-you || "$kind" == ci-failed || "$kind" == stuck || "$kind" == pr-failed || "$kind" == pr-review || "$kind" == review-failed ]] && prio=high
   if [[ -n "$NOTIFY_CMD" ]]; then
     [[ -x "$NOTIFY_CMD" ]] && { "$NOTIFY_CMD" "$title" "$body" "$kind" >/dev/null 2>&1 || echo "agent-notify: NOTIFY_CMD failed" >&2; }
   fi
@@ -162,6 +171,7 @@ handle_review_line() {  # "<date> <time> <task> <status>: <detail>", from agent-
     tests-failed) notify review-failed "$task" "Tests failed: $task" "$detail" ;;
     manual-review) notify pr-review "$task" "Needs your review: $task" "$detail" ;;
     error) notify review-failed "$task" "Review error: $task" "$detail" ;;
+    needs-rebase) notify review-failed "$task" "Needs a rebase: $task" "$detail" ;;
     incomplete) notify review-failed "$task" "Agent did not finish: $task" "$detail" ;;
     no-outcome) notify review-failed "$task" "Agent gave no outcome: $task" "$detail" ;;
   esac
@@ -184,6 +194,87 @@ check_stalls() {
   done
 }
 
+# ---- CI on the PRs the inbox opened ----------------------------------------------------------------
+
+# One PR: report its checks once per head commit, when none are still running. Everything from GitHub (job
+# names, logs) is untrusted: it is cleaned before it reaches a notification, and logs are only written to a
+# file, never executed. The PR URL comes from a result file the host wrote and is matched against a strict
+# pattern before it is passed to gh.
+ci_check_task() {  # ci_check_task <task>
+  local task="$1" f="$INBOX/results/$1.pr.result" url repo view state sha checks total pending fails
+  local verdict names first line job link tmp log sha7 out
+  [[ -f "$f" && ! -L "$f" && ! -e "$NSTATE/ci.$task.closed" ]] || return 0
+  grep -qx 'status=opened' "$f" || return 0
+  url="$(sed -n 's/^url=//p' "$f" | head -n 1)"
+  [[ "$url" =~ ^https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/[0-9]+$ ]] || return 0
+  repo="${BASH_REMATCH[1]}"
+  view="$(timeout 30 gh pr view "$url" --json state,headRefOid 2>/dev/null)" || return 0
+  state="$(jq -r '.state // empty' <<<"$view" 2>/dev/null)" || return 0
+  sha="$(jq -r '.headRefOid // empty' <<<"$view" 2>/dev/null)" || return 0
+  [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || return 0
+  if [[ "$state" != OPEN ]]; then : > "$NSTATE/ci.$task.closed"; return 0; fi
+  # gh pr checks exits non-zero while checks are pending or failing; the JSON is still on stdout.
+  checks="$(timeout 30 gh pr checks "$url" --json name,bucket,link 2>/dev/null || true)"
+  total="$(jq 'length' <<<"$checks" 2>/dev/null)" || return 0
+  [[ "$total" =~ ^[0-9]+$ ]] && (( total > 0 )) || return 0
+  pending="$(jq '[.[] | select(.bucket == "pending")] | length' <<<"$checks")"
+  (( pending == 0 )) || return 0
+  fails="$(jq -r '.[] | select(.bucket == "fail" or .bucket == "cancel") | [.name, .link] | @tsv' <<<"$checks")"
+  if [[ -n "$fails" ]]; then verdict=fail; else verdict=pass; fi
+  [[ "$(cat "$NSTATE/ci.$task" 2>/dev/null || true)" == "$sha $verdict" ]] && return 0
+  echo "$sha $verdict" > "$NSTATE/ci.$task"
+  mkdir -p "$CI_DIR"
+  printf 'sha=%s\nverdict=%s\nurl=%s\ntime=%s\n' "$sha" "$verdict" "$url" "$(date '+%F %T')" > "$CI_DIR/$task.status"
+  if [[ "$verdict" == pass ]]; then
+    rm -f "$CI_DIR/$task.log"
+    notify ci-passed "$task" "CI green: $task" "All checks passed on $(clean "$url" 100)"
+    return 0
+  fi
+  sha7="${sha:0:7}" names="" first=""
+  log="$CI_DIR/$task.log"; tmp="$(mktemp "$CI_DIR/.log.XXXXXX")"
+  printf 'Checks for %s at %s\n%s\n\n' "$task" "$sha7" "$url" > "$tmp"
+  while IFS=$'\t' read -r line link; do
+    [[ -n "$line" ]] || continue
+    names+="${names:+, }$(clean "$line" 40)"
+    printf '===== %s =====\n' "$(clean "$line" 120)" >> "$tmp"
+    out=""
+    if [[ "$link" =~ /job/([0-9]+)$ ]]; then
+      job="${BASH_REMATCH[1]}"
+      out="$(timeout 60 gh run view --repo "$repo" --job "$job" --log-failed 2>/dev/null || true)"
+    fi
+    if [[ -n "$out" ]]; then printf '%s\n' "$out" | tail -n "$CI_LOG_LINES" | tr -cd '\11\12\40-\176' >> "$tmp"
+    else echo "(could not fetch this job's log; see $(clean "$link" 200))" >> "$tmp"; fi
+    echo >> "$tmp"
+  done <<<"$fails"
+  mv "$tmp" "$log"
+  # The first error from the logs just saved, with the line after it (GitHub puts the detail there) and the
+  # "job<TAB>step<TAB>timestamp" prefix removed. Kept short: the whole body is cut at 160 characters.
+  first="$(grep -m1 -i -A1 'error' "$log" 2>/dev/null || true)"
+  [[ -n "$first" ]] || first="$(grep -m1 -i -E 'failed|fatal' "$log" 2>/dev/null || true)"
+  first="$(sed -E "s/^([^$TAB]*$TAB){2}[0-9TZ:.-]+ ?//; s/^[0-9TZ:.-]+ //" <<<"$first")"
+  # a line that ends in a colon only introduces the message, which is on the next line
+  if [[ "$(head -n 1 <<<"$first")" == *: && "$(wc -l <<<"$first")" -ge 2 ]]; then first="$(sed -n 2p <<<"$first")"; fi
+  first="$(tr '\n' ' ' <<<"$first" | tr -s ' ' | sed -E 's/^ //')"
+  notify ci-failed "$task" "CI failed: $task" "$(clean "$names" 30) | $(clean "$first" 80) | ${log/#$HOME/\~}"
+}
+
+check_ci() {
+  command -v gh >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 || return 0
+  local now last f task n=0
+  now="$(date +%s)"; last="$(cat "$NSTATE/ci.last" 2>/dev/null || echo 0)"
+  [[ "$last" =~ ^[0-9]+$ ]] || last=0
+  (( now - last >= CI_INTERVAL )) || return 0
+  echo "$now" > "$NSTATE/ci.last"
+  for f in "$INBOX/results/"*.pr.result; do
+    [[ -e "$f" ]] || continue
+    task="$(basename "$f" .pr.result)"; [[ "$task" =~ $NAME_RE ]] || continue
+    (( n < CI_MAX_PRS )) || break
+    [[ -e "$NSTATE/ci.$task.closed" ]] && continue
+    n=$((n + 1))
+    ci_check_task "$task" || true
+  done
+}
+
 pass() {
   mkdir -p "$NSTATE"; touch "$LOGFILE"
   SENT=0 DROPPED=0
@@ -202,6 +293,7 @@ pass() {
   while IFS= read -r line; do handle_inbox_line "$line"; done < <(new_lines "$INBOX/log" "inboxlog")
   while IFS= read -r line; do handle_review_line "$line"; done < <(new_lines "$AGENTS_HOME/review/log" "reviewlog")
   check_stalls
+  check_ci
   if (( DROPPED > 0 )); then
     deliver more "$DROPPED more agent events" "Too many at once. See: agent log, or $LOGFILE"
   fi

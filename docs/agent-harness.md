@@ -286,6 +286,18 @@ so you do not have to poll `agent ls` from a phone:
 | `PR opened: <task>` | an inbox `pr` request succeeded; the body is the PR URL |
 | `PR failed` / `PR refused` / `PR needs your review` (high) | the inbox `pr` outcomes that need you |
 | `Launch failed: <task>` | an inbox launch was rejected or failed (successful launches are silent) |
+| `CI failed: <task>` (high) | every check on an inbox-opened PR has finished and one failed. The body is the failing job names, the first error and where the log is |
+| `CI green: <task>` | every check on the PR passed: ready for your review |
+
+**CI on PRs.** Every `CI_INTERVAL` seconds (default 120, `AGENT_NOTIFY_CI_INTERVAL`), for each PR in
+`inbox/results/<task>.pr.result` with `status=opened`, `agent-notify` runs `gh pr view` and `gh pr checks` with your
+`gh` login (it needs `gh` and `jq` on the host). Nothing is said while a check is still running. Once they have all
+finished it reports **once per head commit** (a new push is judged again), and stops polling when the PR is merged or
+closed. For a failure it saves the failing jobs' logs (last 80 lines each, control characters removed) to
+`~/agents/ci/<task>.log` and writes `~/agents/ci/<task>.status` (`sha=`, `verdict=`, `url=`), so a Claude session can read
+the error without anyone pasting it. Job names and log text come from GitHub and the PR's own code, so they are cleaned and
+cut before they go into a notification, and the logs are only ever written to a file. The URL has to match
+`https://github.com/<owner>/<repo>/pull/<n>` before it is handed to `gh`.
 
 Every notification is appended to `~/agents/notify.log`. Nothing is sent anywhere until `~/.config/agent-notify.conf`
 sets `NTFY_URL` (a topic URL on an ntfy server, optionally with `NTFY_TOKEN_FILE`) or `NOTIFY_CMD` (an absolute path to
@@ -374,6 +386,7 @@ Verdicts (`review/results/<task>.result`, one line each in `review/log`, test ou
 | `manual-review` | The diff touches CI or review config; its code is not run | yes |
 | `no-commits` | The agent finished without committing anything | no |
 | `incomplete` | The agent wrote `partial` or `blocked` to `/agent-state/outcome`; its code is not run, no PR | yes |
+| `needs-rebase` | The branch conflicts with the repo's default branch (`origin/HEAD`, fetched just before); not run, no PR | yes |
 | `no-outcome` | The agent was asked for an outcome and wrote none (or a stale or unreadable one); not run, no PR | yes |
 | `error` | The tests could not run (podman missing, no network for vcpkg because the image is stale, image missing) or `agent-inbox pr` refused; retried after 30 minutes | yes |
 
@@ -389,6 +402,13 @@ reading its last message with `agent peek <task>`: `echo complete > ~/agents/sta
 `vcpkg install failed`, missing-image or out-of-space error, is recorded as `error`, not `tests-failed`. The container
 has no network and the vcpkg cache is baked into the image, so a `vcpkg.json` change needs the image rebuilt first. An
 `error` is retried every 30 minutes and pings each time until it is fixed.
+
+**What is tested.** When the repo has an `origin`, the branch is merged into its default branch in memory
+(`git merge-tree --write-tree`, nothing is checked out) and `TEST_CMD` runs on the **merged** tree, because that is what
+CI builds and what lands. A branch that passes alone can still fail to merge, or merge into something that doesn't
+configure (the other side added a target the branch's CMake lists dropped). A conflict is `needs-rebase`; the PR body
+says which default-branch commit it was tested against. A repo with no `origin` is tested as the branch alone. To
+re-review after you have fixed the branch: `rm ~/agents/review/results/<task>.result`.
 
 Each finish is reviewed once, keyed on the `done <epoch>` stamp the agent's hook writes. An agent that is resumed
 and finishes again is reviewed again. A pass reviews at most `REVIEW_MAX` (default 2) agents.
