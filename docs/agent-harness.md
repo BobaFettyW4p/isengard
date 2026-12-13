@@ -24,6 +24,12 @@ agent image build                   build the sandbox image
 agent token set|status|rm           manage the Claude token the sandbox uses
 ```
 
+`agent update` fetches the remote, checks it out into `~/agents/self` and re-runs `scripts/install-agent.sh`, which also
+re-installs each companion tool that is already installed (`agent-inbox`, `-next`, `-notify`, `-review`, through its own
+`scripts/install-<tool>.sh`, so the systemd units are refreshed and `agent-notify` is restarted). A tool you never
+installed is left alone. If one of those installs fails, the rest still run, `agent update` exits non-zero, and
+`~/agents/version` is not advanced, so the next `agent update` tries again.
+
 `<repo>` can be `owner/name` (cloned with `gh`), a git URL, a name already under `~/agents/repos`, or a path to a local repo.
 `<name>` is `[a-z0-9-]+`. Set `AGENT_CMD` to run something other than `claude` (the self-test uses this).
 

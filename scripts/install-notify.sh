@@ -22,7 +22,9 @@ CONF
   echo "wrote $conf (no channel configured yet: notifications go to ~/agents/notify.log only)"
 fi
 systemctl --user daemon-reload
-systemctl --user enable --now agent-notify.service
+systemctl --user enable agent-notify.service
+# restart, not just start: the service is a long-running script, so an update needs it relaunched.
+systemctl --user restart agent-notify.service
 echo "installed agent-notify; service: $(systemctl --user is-active agent-notify.service)"
 echo "try it: agent-notify test"
 if [[ "$(loginctl show-user "$USER" -p Linger --value 2>/dev/null)" != yes ]]; then

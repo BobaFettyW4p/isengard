@@ -243,4 +243,28 @@ tail -1 "$U" | grep -q '^# v2$' || fail "update did not install the new agent"
 "$U" update 2>&1 | grep -q "up to date" || fail "second update should be a no-op"
 pass "update syncs the install with the remote"
 
+# update also re-installs the companion tools that are installed, and only records the version once they all are.
+(
+  cd "$T/self-src"
+  for t in inbox review next notify; do
+    printf '#!/usr/bin/%s\necho %s >> "%s/reinstalled"\n[[ -e "%s/fail-%s" ]] && exit 1\nexit 0\n' env "$t" "$T" "$T" "$t" > "scripts/install-$t.sh"
+    sed -i '1s|.*|#!/usr/bin/env bash|' "scripts/install-$t.sh"
+  done
+  echo '# v3' >> bin/agent
+  git add . && git -c user.name=t -c user.email=t@t commit -qm v3
+  git push -q origin main
+)
+for t in inbox review notify; do printf '#!/bin/sh\n' > "$HOME/.local/bin/agent-$t"; chmod +x "$HOME/.local/bin/agent-$t"; done   # next is not installed
+touch "$T/fail-review"
+v2="$(cat "$AGENTS_HOME/version")"
+out="$("$U" update 2>&1)" && fail "update should fail when a companion tool fails to re-install: $out"
+grep -q 'FAILED to re-install: agent-review' <<<"$out" || fail "failure not reported: $out"
+[[ "$(cat "$AGENTS_HOME/version")" == "$v2" ]] || fail "a failed re-install must not record the new version"
+[[ "$(sort "$T/reinstalled" | tr '\n' ' ')" == "inbox notify review " ]] || fail "wrong tools re-installed: $(cat "$T/reinstalled")"
+rm -f "$T/fail-review" "$T/reinstalled"
+out="$("$U" update 2>&1)" || fail "update retry: $out"
+[[ "$(sort "$T/reinstalled" | tr '\n' ' ')" == "inbox notify review " ]] || fail "retry should re-install inbox, notify and review only: $(cat "$T/reinstalled")"
+[[ "$(cat "$AGENTS_HOME/version")" == "$(git -C "$T/self-src" rev-parse HEAD)" ]] || fail "update did not record the version after a clean re-install"
+pass "update re-installs installed companion tools, skips ones that were never installed, and retries after a failure"
+
 echo "all passed"
