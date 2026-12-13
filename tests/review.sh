@@ -165,6 +165,34 @@ echo complete > "$A/state/oc-part.d/outcome"; rm -f "$A/review/results/oc-part.r
 expect oc-part pr-requested
 pass "a person can override an incomplete verdict"
 
+# --- the branch is tested merged into the default branch, because that is what lands --------------------
+# origin/main moves on after the agents branch: one file nobody touches, and a change to README.
+G checkout -q -b tmp-main "$BASE"; echo "from main" > "$H/main-only.txt"; echo "main's README" > "$H/README"
+G add -A; G commit -qm "main moves on"; MAINTIP="$(G rev-parse HEAD)"; G checkout -q main; G branch -q -D tmp-main
+G update-ref refs/remotes/origin/main "$MAINTIP"; G symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
+: > "$T/podman-tar"; before="$(pcalls)"
+mkagent mg-clean gone 'Adds a file' src/m1.py; "$BIN" run
+expect mg-clean pr-requested
+grep -q 'main-only.txt' "$T/podman-tar" || fail "tests did not run on the merged tree (main's file is missing from what was tested)"
+grep -q 'src/m1.py' "$T/podman-tar" || fail "tests did not include the branch's own file"
+grep -q "merged into the default branch at" "$A/inbox/requests/mg-clean.pr.body" || fail "PR body does not say what was tested"
+pass "a branch that merges cleanly is tested merged into the default branch"
+before="$(pcalls)"
+G checkout -q -b agent/mg-conflict "$BASE"; echo "agent's README" > "$H/README"; G add -A; G commit -qm 'Edits README'; G checkout -q main
+printf 'MODE=sandbox\nREPO=%s\nBRANCH=agent/mg-conflict\nBASE=origin/main\nBASE_SHA=%s\nWORKTREE=/x\nSTARTED=1\n' "$H" "$BASE" > "$A/state/mg-conflict.env"
+mkdir -p "$A/state/mg-conflict.d"; echo "done $STAMP" > "$A/state/mg-conflict.d/status"; echo "mg-conflict rrepo[sb] gone 1m x" >> "$T/statuses"
+"$BIN" run
+expect mg-conflict needs-rebase
+[[ "$(res mg-conflict)" == *"README"* && "$(res mg-conflict)" == *"origin/main"* ]] || fail "conflicting file or base not named: $(res mg-conflict)"
+[[ "$(pcalls)" == "$before" ]] || fail "tests ran on a branch that conflicts with the default branch"
+[[ ! -e "$A/inbox/requests/mg-conflict.prreq" ]] || fail "a PR was requested for a conflicting branch"
+pass "a branch that conflicts with the default branch is needs-rebase: named, not tested, no PR"
+rm -f "$A/review/results/mg-conflict.result"
+G update-ref -d refs/remotes/origin/HEAD; G update-ref -d refs/remotes/origin/main; : > "$T/podman-tar"
+"$BIN" run
+expect mg-conflict pr-requested; grep -q 'main-only.txt' "$T/podman-tar" && fail "a repo with no origin should be tested as the branch alone"
+pass "a repo with no origin is tested as the branch alone"
+
 # --- protected paths: not even run -------------------------------------------------------------------
 before="$(pcalls)"
 mkagent ci gone 'Edit CI' src/ok.py .github/workflows/ci.yml

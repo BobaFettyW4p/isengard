@@ -12,9 +12,12 @@
 #      `complete` to /agent-state/outcome: `incomplete` (it said partial or blocked) or `no-outcome` (it said nothing)
 #   3. import its branch (`agent diff`, a git bundle: plain data) and stop at `no-commits` if it has none
 #   4. `manual-review` if the diff touches CI or review config (same list as agent-inbox)
-#   5. run the repo's TEST_CMD on the branch in a throwaway container: no network, no credentials, nothing
+#   5. merge the branch into the repo's current default branch (origin/HEAD, after a best-effort fetch) in
+#      memory: `needs-rebase` if that conflicts, and otherwise the tests below run on the MERGED tree, since
+#      that is what CI builds and what lands. A repo with no origin is tested as the branch alone.
+#   6. run the repo's TEST_CMD on that tree in a throwaway container: no network, no credentials, nothing
 #      mounted but a scratch directory the branch is unpacked into (inside the container)
-#   6. `tests-failed` if it exits non-zero or times out, but `error` (retried) if the log shows the tests could not
+#   7. `tests-failed` if it exits non-zero or times out, but `error` (retried) if the log shows the tests could not
 #      run at all (no network for vcpkg, podman failing, image missing): that says nothing about the branch.
 #      Otherwise `pr-requested`: it submits a PR request
 #      to agent-inbox, which re-checks the agent and opens the draft PR with the host's gh login
@@ -178,6 +181,36 @@ read_outcome() {  # read_outcome <task>
   return 0
 }
 
+# ---- merging into the default branch -------------------------------------------------------------------
+
+# Prints the ref the branch will merge into (after a best-effort fetch), or nothing if the repo has no origin.
+base_ref() {
+  local r
+  GIT_TERMINAL_PROMPT=0 timeout 60 git -C "$ST_REPO" fetch -q origin >/dev/null 2>&1 || true
+  for r in refs/remotes/origin/HEAD refs/remotes/origin/main refs/remotes/origin/master; do
+    if git -C "$ST_REPO" rev-parse --verify -q "$r^{commit}" >/dev/null 2>&1; then
+      # origin/HEAD is a symbolic ref: name the branch it points at, so messages say origin/main
+      git -C "$ST_REPO" symbolic-ref -q "$r" 2>/dev/null || echo "$r"
+      return 0
+    fi
+  done
+  return 0
+}
+
+# Merges <head> into <base> in memory (nothing is checked out or written to a branch). Sets MERGE_STATE to
+# clean (MERGE_TREE is the merged tree), conflict (MERGE_FILES lists the conflicted paths) or unknown
+# (git too old for merge-tree --write-tree, or it failed: the caller tests the branch alone).
+try_merge() {  # try_merge <base-ref> <head>
+  local out rc=0
+  MERGE_STATE=unknown MERGE_TREE="" MERGE_FILES=""
+  out="$(git -C "$ST_REPO" merge-tree --write-tree --name-only --no-messages "$1" "$2" 2>/dev/null)" || rc=$?
+  case "$rc" in
+    0) MERGE_STATE=clean; MERGE_TREE="$(head -n 1 <<<"$out")" ;;
+    1) MERGE_STATE=conflict; MERGE_FILES="$(tail -n +2 <<<"$out" | tr '\n' ' ')" ;;
+  esac
+  [[ "$MERGE_STATE" != clean || "$MERGE_TREE" =~ ^[0-9a-f]{40,64}$ ]] || MERGE_STATE=unknown
+}
+
 # ---- tests --------------------------------------------------------------------------------------------
 
 # Sets INFRA_WHY and returns 0 if a failed test run says nothing about the branch: podman or the shell
@@ -191,12 +224,12 @@ infra_failure() {  # infra_failure <log> <rc>
 
 # Unpacks the branch inside a throwaway container and runs the test command there. Sets TEST_RC
 # (124 = timed out). Output (the last MAX_LOG bytes) goes to $1.
-run_tests() {  # run_tests <log> <task> <image> <cmd> <timeout>
-  local log="$1" task="$2" image="$3" cmd="$4" secs="$5" work cname="review-$2" rcs
+run_tests() {  # run_tests <log> <task> <image> <cmd> <timeout> [tree-ish; default: the agent's branch]
+  local log="$1" task="$2" image="$3" cmd="$4" secs="$5" src="${6:-refs/heads/$ST_BRANCH}" work cname="review-$2" rcs
   work="$(mktemp -d "$REVIEW/work.XXXXXX")"
   podman rm -f "$cname" >/dev/null 2>&1 || true
   set +e
-  git -C "$ST_REPO" archive --format=tar "refs/heads/$ST_BRANCH" \
+  git -C "$ST_REPO" archive --format=tar "$src" \
     | timeout --kill-after=30 "$secs" podman run -i --rm --name "$cname" --network=none \
         --security-opt=label=disable "${SB_FLAGS[@]}" -e "TEST_CMD=$cmd" -v "$work:/work" -w /work "$image" \
         bash -c 'tar -xf - -C /work && exec bash -c "$TEST_CMD"' 2>&1 \
@@ -218,7 +251,8 @@ write_pr_text() {  # write_pr_text <title-file> <body-file> <task> <head> <image
   printf '%s\n' "$title" > "$tf"
   {
     printf 'Opened automatically by agent-review for agent `%s` after its tests passed. It is a draft: read the diff before merging.\n\n' "$task"
-    printf 'Tests passed on `%s` in a network-less container (image `%s`): `%s`\n\n' "${head:0:12}" "$image" "$(printf '%s' "$cmd" | tr -d '`')"
+    printf 'Tests passed on `%s`%s in a network-less container (image `%s`): `%s`\n\n' "${head:0:12}" \
+      "${TEST_BASE:+ merged into the default branch at \`$TEST_BASE\`}" "$image" "$(printf '%s' "$cmd" | tr -d '`')"
     printf 'Commits:\n```\n'
     LC_ALL=C git -C "$ST_REPO" log --reverse --format='%h %s' "$ST_BASE_SHA..$head" | head -n 20 | tr -d '@`' | tr -cd '[:print:]\n' | cut -c1-200 || true
     printf '```\n\nDiffstat:\n```\n'
@@ -231,7 +265,7 @@ write_pr_text() {  # write_pr_text <title-file> <body-file> <task> <head> <image
 
 # Returns 1 if the agent was skipped (not ours, already reviewed), 0 if it was reviewed and a verdict recorded.
 review_one() {
-  local task="$1" stamp="$2" image prior_stamp prior_status prior_time head n bad p tf bf out rc outcome
+  local task="$1" stamp="$2" image prior_stamp prior_status prior_time head n bad p tf bf out rc outcome base
   read_state "$task" || return 1
   read_review_conf "$ST_NAME" || { [[ -n "$CFG_ERR" ]] && echo "agent-review: repos/$ST_NAME.review: $CFG_ERR" >&2; return 1; }
   image="$(read_conf_image "$REPOS/$ST_NAME.conf")" || return 1
@@ -273,8 +307,24 @@ review_one() {
   fi
 
   command -v podman >/dev/null || { record "$task" error "$stamp" "$head" "podman not found"; return 0; }
+
+  # Test what will land, not the branch alone: a branch can pass by itself and still not merge, or merge into
+  # something that does not configure (the other side added a target the branch's CMake lists dropped).
+  TEST_SRC="refs/heads/$ST_BRANCH" TEST_BASE=""
+  base="$(base_ref)"
+  if [[ -n "$base" ]]; then
+    try_merge "$base" "$head"
+    case "$MERGE_STATE" in
+      conflict)
+        record "$task" needs-rebase "$stamp" "$head" "conflicts with ${base#refs/remotes/} in: ${MERGE_FILES% }. Not tested. Merge or rebase it onto the default branch, then: rm $RESULTS/$task.result"
+        return 0 ;;
+      clean)
+        TEST_SRC="$MERGE_TREE"; TEST_BASE="$(git -C "$ST_REPO" rev-parse --short=12 "$base^{commit}")" ;;
+    esac
+  fi
+
   TEST_RC=0
-  run_tests "$LOGS/$task.test.log" "$task" "$image" "$CFG_CMD" "$CFG_TIMEOUT"
+  run_tests "$LOGS/$task.test.log" "$task" "$image" "$CFG_CMD" "$CFG_TIMEOUT" "$TEST_SRC"
   if (( TEST_RC == 124 || TEST_RC == 137 )); then
     record "$task" tests-failed "$stamp" "$head" "tests timed out after ${CFG_TIMEOUT}s; log: $LOGS/$task.test.log"; return 0
   elif (( TEST_RC != 0 )); then
