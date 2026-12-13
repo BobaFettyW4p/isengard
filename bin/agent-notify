@@ -162,6 +162,8 @@ handle_review_line() {  # "<date> <time> <task> <status>: <detail>", from agent-
     tests-failed) notify review-failed "$task" "Tests failed: $task" "$detail" ;;
     manual-review) notify pr-review "$task" "Needs your review: $task" "$detail" ;;
     error) notify review-failed "$task" "Review error: $task" "$detail" ;;
+    incomplete) notify review-failed "$task" "Agent did not finish: $task" "$detail" ;;
+    no-outcome) notify review-failed "$task" "Agent gave no outcome: $task" "$detail" ;;
   esac
 }
 

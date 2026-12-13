@@ -8,11 +8,15 @@
 # Per finished agent, in order:
 #   1. skip it unless it is a sandbox agent on a repo that opted in to BOTH the inbox (repos/<repo>.conf)
 #      and review (repos/<repo>.review, below), and it has not been reviewed since it last finished
-#   2. import its branch (`agent diff`, a git bundle: plain data) and stop at `no-commits` if it has none
-#   3. `manual-review` if the diff touches CI or review config (same list as agent-inbox)
-#   4. run the repo's TEST_CMD on the branch in a throwaway container: no network, no credentials, nothing
+#   2. if its launch prompt asked for an outcome report (see OUTCOME_MARKER), stop unless the agent wrote
+#      `complete` to /agent-state/outcome: `incomplete` (it said partial or blocked) or `no-outcome` (it said nothing)
+#   3. import its branch (`agent diff`, a git bundle: plain data) and stop at `no-commits` if it has none
+#   4. `manual-review` if the diff touches CI or review config (same list as agent-inbox)
+#   5. run the repo's TEST_CMD on the branch in a throwaway container: no network, no credentials, nothing
 #      mounted but a scratch directory the branch is unpacked into (inside the container)
-#   5. `tests-failed` if it exits non-zero or times out; otherwise `pr-requested`: it submits a PR request
+#   6. `tests-failed` if it exits non-zero or times out, but `error` (retried) if the log shows the tests could not
+#      run at all (no network for vcpkg, podman failing, image missing): that says nothing about the branch.
+#      Otherwise `pr-requested`: it submits a PR request
 #      to agent-inbox, which re-checks the agent and opens the draft PR with the host's gh login
 # Verdicts: results are in ~/agents/review/results/<task>.result, test output in review/logs/<task>.test.log,
 # and one line per verdict in review/log, which agent-notify turns into a ping for everything but pr-requested.
@@ -39,6 +43,13 @@ INBOX_BIN="${INBOX_BIN:-$HOME/.local/bin/agent-inbox}"
 MAX_PER_PASS="${REVIEW_MAX:-2}"
 MAX_LOG=200000
 ERROR_RETRY_SECS=1800
+# Prompts that carry this path ask the agent to report `complete`, `partial` or `blocked` there before
+# its final message. agent-next writes it into every prompt it sends; hand-launched agents don't have it.
+OUTCOME_MARKER='/agent-state/outcome'
+# Signs that the test run failed for reasons outside the branch. vcpkg is included because the image's
+# binary cache is warmed from vcpkg.json at build time and the container has no network, so any
+# `vcpkg install failed` means the image is stale, not that the agent's code is wrong.
+INFRA_RE='Could not resolve host|Temporary failure in name resolution|Network is unreachable|vcpkg install failed|Unable to find image|image not known|No space left on device'
 DEFAULT_TIMEOUT=1800
 MAX_TIMEOUT=7200
 NAME_RE='^[a-z0-9][a-z0-9-]{0,39}$'
@@ -104,16 +115,17 @@ read_review_conf() {
 # Reads MODE, REPO, BRANCH and BASE_SHA from state/<task>.env without sourcing it (the same checks as
 # agent-inbox). Sets ST_* on success; on failure returns 1.
 read_state() {
-  local task="$1" f="$STATE/$1.env" line name
-  ST_MODE="" ST_REPO="" ST_BRANCH="" ST_BASE_SHA="" ST_NAME=""
+  local task="$1" f="$STATE/$1.env" line name v
+  ST_MODE="" ST_REPO="" ST_BRANCH="" ST_BASE_SHA="" ST_NAME="" ST_STARTED=0
   [[ -f "$f" && ! -L "$f" ]] || return 1
   while IFS= read -r line || [[ -n "$line" ]]; do
-    [[ "$line" =~ ^(MODE|REPO|BRANCH|BASE_SHA)=([A-Za-z0-9_./-]+)$ ]] || continue
+    [[ "$line" =~ ^(MODE|REPO|BRANCH|BASE_SHA|STARTED)=([A-Za-z0-9_./-]+)$ ]] || continue
     case "${BASH_REMATCH[1]}" in
       MODE) ST_MODE="${BASH_REMATCH[2]}" ;;
       REPO) ST_REPO="${BASH_REMATCH[2]}" ;;
       BRANCH) ST_BRANCH="${BASH_REMATCH[2]}" ;;
       BASE_SHA) ST_BASE_SHA="${BASH_REMATCH[2]}" ;;
+      STARTED) v="${BASH_REMATCH[2]}"; [[ "$v" =~ ^[0-9]{1,12}$ ]] && ST_STARTED="$v" ;;
     esac
   done < "$f"
   [[ "$ST_MODE" == sandbox && "$ST_BRANCH" == "agent/$task" && "$ST_BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || return 1
@@ -143,7 +155,39 @@ done_agents() {
   done < <("$AGENT" ls 2>/dev/null | awk 'NR > 1 { print $1, $2, $3 }')
 }
 
+# ---- outcome report --------------------------------------------------------------------------------------
+
+# Whether this agent was asked to report an outcome. Read from the prompt the inbox claimed (host-owned: the
+# agent cannot edit it), not from anything in the agent's own state directory.
+outcome_required() {  # outcome_required <task>
+  local f="$INBOX/claimed/$1.prompt"
+  [[ -f "$f" && ! -L "$f" ]] && grep -qF -- "$OUTCOME_MARKER" "$f"
+}
+
+# Prints complete, partial or blocked from state/<task>.d/outcome, or nothing if the file is missing, not a
+# regular file, too big, older than the agent's launch, or says anything else. The agent writes it, so it is
+# only ever matched against three words. It is a filter, not proof: an agent can claim `complete`.
+read_outcome() {  # read_outcome <task>
+  local f="$STATE/$1.d/outcome" line=""
+  [[ -f "$f" && ! -L "$f" ]] || return 0
+  (( $(stat -c %s "$f") <= 64 )) || return 0
+  (( $(stat -c %Y "$f") >= ST_STARTED )) || return 0
+  IFS= read -r line < "$f" || true
+  line="${line//[[:space:]]/}"
+  [[ "$line" =~ ^(complete|partial|blocked)$ ]] && echo "$line"
+  return 0
+}
+
 # ---- tests --------------------------------------------------------------------------------------------
+
+# Sets INFRA_WHY and returns 0 if a failed test run says nothing about the branch: podman or the shell
+# could not start the command (125 to 127), or the log shows an environment error (INFRA_RE).
+infra_failure() {  # infra_failure <log> <rc>
+  INFRA_WHY=""
+  if (( $2 >= 125 && $2 <= 127 )); then INFRA_WHY="the test command could not start (exit $2)"; return 0; fi
+  INFRA_WHY="$(grep -m1 -o -i -E "$INFRA_RE" "$1" 2>/dev/null || true)"
+  [[ -n "$INFRA_WHY" ]]
+}
 
 # Unpacks the branch inside a throwaway container and runs the test command there. Sets TEST_RC
 # (124 = timed out). Output (the last MAX_LOG bytes) goes to $1.
@@ -187,7 +231,7 @@ write_pr_text() {  # write_pr_text <title-file> <body-file> <task> <head> <image
 
 # Returns 1 if the agent was skipped (not ours, already reviewed), 0 if it was reviewed and a verdict recorded.
 review_one() {
-  local task="$1" stamp="$2" image prior_stamp prior_status prior_time head n bad p tf bf out rc
+  local task="$1" stamp="$2" image prior_stamp prior_status prior_time head n bad p tf bf out rc outcome
   read_state "$task" || return 1
   read_review_conf "$ST_NAME" || { [[ -n "$CFG_ERR" ]] && echo "agent-review: repos/$ST_NAME.review: $CFG_ERR" >&2; return 1; }
   image="$(read_conf_image "$REPOS/$ST_NAME.conf")" || return 1
@@ -200,6 +244,19 @@ review_one() {
   # A PR is already requested or open for this task: nothing to review.
   [[ ! -e "$INBOX/requests/$task.prreq" ]] || return 1
   if grep -qx 'status=opened' "$INBOX/results/$task.pr.result" 2>/dev/null; then return 1; fi
+
+  if outcome_required "$task"; then
+    outcome="$(read_outcome "$task")"
+    case "$outcome" in
+      complete) ;;
+      partial|blocked)
+        record "$task" incomplete "$stamp" "" "agent reported '$outcome'; not tested, no PR. Read its last message (agent peek $task). To review anyway: echo complete > $STATE/$task.d/outcome; rm $RESULTS/$task.result"
+        return 0 ;;
+      *)
+        record "$task" no-outcome "$stamp" "" "agent finished without writing complete, partial or blocked to $OUTCOME_MARKER; not tested, no PR. Read its last message (agent peek $task). To review anyway: echo complete > $STATE/$task.d/outcome; rm $RESULTS/$task.result"
+        return 0 ;;
+    esac
+  fi
 
   rc=0; timeout 300 "$AGENT" diff "$task" >/dev/null 2>&1 || rc=$?
   head="$(git -C "$ST_REPO" rev-parse --verify -q "refs/heads/$ST_BRANCH^{commit}" 2>/dev/null || true)"
@@ -221,6 +278,9 @@ review_one() {
   if (( TEST_RC == 124 || TEST_RC == 137 )); then
     record "$task" tests-failed "$stamp" "$head" "tests timed out after ${CFG_TIMEOUT}s; log: $LOGS/$task.test.log"; return 0
   elif (( TEST_RC != 0 )); then
+    if infra_failure "$LOGS/$task.test.log" "$TEST_RC"; then
+      record "$task" error "$stamp" "$head" "tests could not run, which says nothing about the branch: $INFRA_WHY. Fix the image or host (a vcpkg.json change needs the image rebuilt); retried in 30 minutes. log: $LOGS/$task.test.log"; return 0
+    fi
     record "$task" tests-failed "$stamp" "$head" "tests exited $TEST_RC; log: $LOGS/$task.test.log"; return 0
   fi
 

@@ -107,12 +107,16 @@ mkdir -p "$A/review"
   echo '2026-11-27 12:00:02 rv-c manual-review: changes CI or review config (.github/workflows/ci.yml)'
   echo '2026-11-27 12:00:03 rv-d error: podman not found'
   echo '2026-11-27 12:00:04 rv-e no-commits: finished with no commits'
+  echo "2026-11-27 12:00:04 rv-f incomplete: agent reported 'blocked'; not tested"
+  echo '2026-11-27 12:00:04 rv-g no-outcome: agent finished without writing an outcome'
   echo '2026-11-27 12:00:05 Bad_Name tests-failed: x'; } >> "$A/review/log"
 : > "$GOT"; rm -f "$T"/ns/last.*; once
 grep -q '^review-failed|Tests failed: rv-b|tests exited 2' "$GOT" || fail "review tests-failed: $(cat "$GOT")"
 grep -q '^pr-review|Needs your review: rv-c|' "$GOT" || fail "review manual-review"
 grep -q '^review-failed|Review error: rv-d|podman not found$' "$GOT" || fail "review error"
-[[ "$(n)" == 3 ]] || fail "pr-requested, no-commits and bad names must not notify: $(cat "$GOT")"
+grep -q '^review-failed|Agent did not finish: rv-f|' "$GOT" || fail "review incomplete"
+grep -q '^review-failed|Agent gave no outcome: rv-g|' "$GOT" || fail "review no-outcome"
+[[ "$(n)" == 5 ]] || fail "pr-requested, no-commits and bad names must not notify: $(cat "$GOT")"
 pass "review verdicts: tests failed, needs review and errors notify; pr-requested and no-commits do not"
 
 # --- stuck agents ------------------------------------------------------------------------------
