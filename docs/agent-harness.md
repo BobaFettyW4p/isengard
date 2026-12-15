@@ -345,6 +345,8 @@ Cards are read from the plan's default branch on `origin`, after a fetch of its 
 
 Each ready task becomes one `agent-inbox submit <repo> <name> <prompt>`. The prompt is a fixed preamble (task id, branch, "commit and stop, don't push", the final-message checklist), then the card, then the plan's `PLAN.md`. It must fit the inbox's 32 KB limit, or the task is skipped with a warning. Submissions stop at `NEXT_MAX` (default: the inbox cap of 4) minus active agents and pending requests.
 
+**Backpressure.** Review is the slow end, so `agent-next` also holds a repo that already has `NEXT_MAX_OPEN` (default 4; `0` turns it off) open `agent/*` PRs: no new tasks for it until some merge or close. The hold is printed and logged to `next.log`. Other repos in the plan keep flowing.
+
 If `gh` fails for a repo, nothing in that repo is submitted that run, because PR state is unknown. The inbox does all the validation and launching. Every submit is logged to `~/agents/next.log`, and `agent-notify` reports launch failures as usual.
 
 **Running it on a timer.** `scripts/install-next.sh` installs `agent-next.timer`, which runs every 10 minutes once `~/.config/agent-next.conf` sets `NEXT_PLANS=<plan> ...`. The loop is then: an agent finishes and notify pings you; you open the draft PR (`agent-inbox pr`) or, for a PR that touches CI, `agent pr`; you merge; within 10 minutes the tasks that merge unblocked are submitted. Run `agent clean` now and then to remove merged agents.
@@ -409,6 +411,9 @@ CI builds and what lands. A branch that passes alone can still fail to merge, or
 configure (the other side added a target the branch's CMake lists dropped). A conflict is `needs-rebase`; the PR body
 says which default-branch commit it was tested against. A repo with no `origin` is tested as the branch alone. To
 re-review after you have fixed the branch: `rm ~/agents/review/results/<task>.result`.
+
+The first pass writes `review/since` (the current time) and only reviews agents that finish after it, so installing the
+reviewer does not retest old, often already merged, work. Edit or delete that file to move the cutoff.
 
 Each finish is reviewed once, keyed on the `done <epoch>` stamp the agent's hook writes. An agent that is resumed
 and finishes again is reviewed again. A pass reviews at most `REVIEW_MAX` (default 2) agents.
