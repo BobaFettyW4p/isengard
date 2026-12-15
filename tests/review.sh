@@ -55,6 +55,7 @@ pcalls() { grep -c '^---$' "$T/podman-calls" || true; }
 res() { cat "$A/review/results/$1.result" 2>/dev/null || true; }
 expect() { [[ "$(res "$1")" == *"status=$2"* ]] || fail "$1: wanted status=$2, got: $(res "$1")"; }
 STAMP=1000
+mkdir -p "$A/review"; echo 0 > "$A/review/since"
 # mkagent <task> <status> <commit-subject|-> <file>...: a sandbox agent whose branch adds the files
 mkagent() {
   local task="$1" status="$2" subj="$3" f; shift 3
@@ -250,7 +251,7 @@ commits="$(awk '/^Commits:/ { f = 1 } f { print } f && /^```$/ { if (++c == 2) e
 pass "@ and backticks are stripped from agent-written PR text, and nothing in it is executed"
 
 # --- per-pass limit and dry run ------------------------------------------------------------------------
-rm -rf "$A/review" "$A/inbox/requests"/* "$A/inbox/results"/*; : > "$T/statuses"; rm -f "$A/state"/*.env
+rm -rf "$A/review" "$A/inbox/requests"/* "$A/inbox/results"/*; mkdir -p "$A/review"; echo 0 > "$A/review/since"; : > "$T/statuses"; rm -f "$A/state"/*.env
 for i in 1 2 3; do mkagent "lim$i" gone "Work $i" "src/l$i.py"; done
 REVIEW_MAX=2 "$BIN" run
 n=0; for i in 1 2 3; do [[ -n "$(res "lim$i")" ]] && n=$((n + 1)); done
@@ -258,10 +259,20 @@ n=0; for i in 1 2 3; do [[ -n "$(res "lim$i")" ]] && n=$((n + 1)); done
 REVIEW_MAX=2 "$BIN" run
 for i in 1 2 3; do expect "lim$i" pr-requested; done
 pass "a pass reviews at most REVIEW_MAX agents; the rest wait for the next pass"
-rm -rf "$A/review"; before="$(pcalls)"
+rm -rf "$A/review"; mkdir -p "$A/review"; echo 0 > "$A/review/since"; before="$(pcalls)"
 out="$("$BIN" run -n)"
 [[ "$out" == *"would review lim1"* && "$(pcalls)" == "$before" && -z "$(res lim1)" ]] || fail "dry run did something: $out"
 pass "run -n lists what it would review and changes nothing"
+
+# --- baseline: only agents that finish after the first pass are reviewed ---------------------------
+rm -rf "$A/review" "$A/inbox/requests"/* "$A/inbox/results"/*; : > "$T/statuses"; rm -f "$A/state"/*.env
+STAMP=1000; mkagent oldwork gone 'Old work' src/o.py
+before="$(pcalls)"; "$BIN" run -n >/dev/null; [[ ! -e "$A/review/since" ]] || fail "a dry run must not write the cutoff"
+"$BIN" run
+[[ -f "$A/review/since" && -z "$(res oldwork)" && "$(pcalls)" == "$before" ]] || fail "work that finished before the first pass was reviewed"
+STAMP=$(( $(date +%s) + 100 )); mkagent newwork gone 'New work' src/n.py; "$BIN" run
+expect newwork pr-requested; [[ -z "$(res oldwork)" ]] || fail "old work reviewed on a later pass"
+pass "the first pass sets a cutoff: earlier finishes are skipped, later ones are reviewed"
 
 "$BIN" status | grep -q . || true
 echo "all agent-review tests passed"

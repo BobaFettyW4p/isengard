@@ -412,6 +412,9 @@ configure (the other side added a target the branch's CMake lists dropped). A co
 says which default-branch commit it was tested against. A repo with no `origin` is tested as the branch alone. To
 re-review after you have fixed the branch: `rm ~/agents/review/results/<task>.result`.
 
+The first pass writes `review/since` (the current time) and only reviews agents that finish after it, so installing the
+reviewer does not retest old, often already merged, work. Edit or delete that file to move the cutoff.
+
 Each finish is reviewed once, keyed on the `done <epoch>` stamp the agent's hook writes. An agent that is resumed
 and finishes again is reviewed again. A pass reviews at most `REVIEW_MAX` (default 2) agents.
 

@@ -2,7 +2,8 @@
 # agent-review: looks at finished sandbox agents on a schedule, runs the repo's tests on each agent's
 # branch, and asks agent-inbox to open a DRAFT PR when they pass. Everything else is flagged for you.
 #
-#   agent-review run [-n]     one pass over finished agents (systemd timer); -n lists what it would review
+#   agent-review run [-n]     one pass over finished agents (systemd timer); -n lists what it would review.
+#                             Only agents that finish after the first pass are reviewed (review/since)
 #   agent-review status       the latest verdict for every reviewed agent
 #
 # Per finished agent, in order:
@@ -355,13 +356,19 @@ review_one() {
 }
 
 cmd_run() {
-  local dry=0 task stamp reviewed=0
+  local dry=0 task stamp reviewed=0 since
   [[ "${1:-}" == -n ]] && dry=1
   [[ -d "$STATE" ]] || die "no agents directory at $STATE"
   mkdir -p "$RESULTS" "$LOGS"
   exec 9> "$REVIEW/.lock"
   flock -n 9 || exit 0
+  # Baseline: agents that finished before the first pass are old work (often merged already), so only
+  # agents that finish after review/since are reviewed. Edit or delete that file to change the cutoff.
+  if [[ ! -f "$REVIEW/since" ]] && (( ! dry )); then date +%s > "$REVIEW/since"; fi
+  since="$(cat "$REVIEW/since" 2>/dev/null || date +%s)"
+  [[ "$since" =~ ^[0-9]+$ ]] || since="$(date +%s)"
   while read -r task stamp; do
+    (( stamp >= since )) || continue
     if (( dry )); then
       read_state "$task" && read_review_conf "$ST_NAME" || continue
       [[ "$(result_field "$task" stamp)" == "$stamp" ]] && continue
