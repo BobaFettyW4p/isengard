@@ -37,6 +37,8 @@ tar -t >> "$T/podman-tar" 2>/dev/null
 echo "fake test output"
 [[ -e "$T/podman-out" ]] && cat "$T/podman-out"
 [[ -e "$T/podman-sleep" ]] && exec sleep 5
+# Race simulation: someone else opens the PR while the tests run.
+[[ -e "$T/podman-open-pr" ]] && printf 'status=opened\nurl=https://github.com/o/r/pull/9\n' > "$A/inbox/results/\$(cat "$T/podman-open-pr").pr.result"
 exit "\$(cat "$T/podman-rc" 2>/dev/null || echo 0)"
 EOF
 chmod +x "$T/bin/podman"
@@ -216,6 +218,14 @@ mkagent pending gone 'Req pending' src/e.py; echo KIND=pr > "$A/inbox/requests/p
 for t in busy opened pending; do [[ -z "$(res "$t")" ]] || fail "$t should have been skipped: $(res "$t")"; done
 [[ "$(pcalls)" == "$before" ]] || fail "tests ran for an ineligible agent"
 pass "working agents and tasks with a PR open or requested are skipped"
+
+# The tests take a while; if someone else opens the PR meanwhile, step aside instead of recording an error.
+mkagent racer gone 'Raced' src/r.py; echo racer > "$T/podman-open-pr"
+"$BIN" run; rm -f "$T/podman-open-pr"
+[[ -z "$(res racer)" ]] || fail "racer: a PR opened during the tests must not produce a verdict: $(res racer)"
+[[ ! -e "$A/inbox/requests/racer.prreq" ]] || fail "racer: a second PR was requested"
+pass "a PR opened while the tests ran is left alone (no error, no second request)"
+before="$(pcalls)"
 
 mv "$A/repos/rrepo.review" "$T/rrepo.review"; mkagent noreview gone 'No opt-in' src/f.py; "$BIN" run
 [[ -z "$(res noreview)" && "$(pcalls)" == "$before" ]] || fail "a repo without repos/<repo>.review was reviewed"

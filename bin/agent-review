@@ -263,6 +263,12 @@ write_pr_text() {  # write_pr_text <title-file> <body-file> <task> <head> <image
 
 # ---- one agent --------------------------------------------------------------------------------------------
 
+# A PR for <task> is already requested or opened (by anyone). Checked before the tests and again before asking.
+pr_in_flight() {
+  [[ -e "$INBOX/requests/$1.prreq" ]] && return 0
+  grep -qx 'status=opened' "$INBOX/results/$1.pr.result" 2>/dev/null
+}
+
 # Returns 1 if the agent was skipped (not ours, already reviewed), 0 if it was reviewed and a verdict recorded.
 review_one() {
   local task="$1" stamp="$2" image prior_stamp prior_status prior_time head n bad p tf bf out rc outcome base
@@ -276,8 +282,7 @@ review_one() {
     (( $(date +%s) - prior_time >= ERROR_RETRY_SECS )) || return 1
   fi
   # A PR is already requested or open for this task: nothing to review.
-  [[ ! -e "$INBOX/requests/$task.prreq" ]] || return 1
-  if grep -qx 'status=opened' "$INBOX/results/$task.pr.result" 2>/dev/null; then return 1; fi
+  pr_in_flight "$task" && return 1
 
   if outcome_required "$task"; then
     outcome="$(read_outcome "$task")"
@@ -333,6 +338,10 @@ review_one() {
     fi
     record "$task" tests-failed "$stamp" "$head" "tests exited $TEST_RC; log: $LOGS/$task.test.log"; return 0
   fi
+
+  # The tests ran for a while. If someone else requested or opened the PR meanwhile, agent-inbox would refuse
+  # ours; one owner per output, so step aside quietly instead of recording an error.
+  pr_in_flight "$task" && return 1
 
   tf="$(mktemp "$REVIEW/.title.XXXXXX")"; bf="$(mktemp "$REVIEW/.body.XXXXXX")"
   write_pr_text "$tf" "$bf" "$task" "$head" "$image" "$CFG_CMD"

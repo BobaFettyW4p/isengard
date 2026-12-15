@@ -26,6 +26,8 @@
 #   waiting  some dep not merged yet
 # Ready tasks are submitted with `agent-inbox submit`, at most as many as there are free slots
 # (NEXT_MAX, default the inbox cap of 4, minus active agents and pending requests).
+# Backpressure: review is the slow end, so a repo with NEXT_MAX_OPEN (default 4; 0 = no limit) or more open
+# agent PRs gets no new tasks until some merge or close. The board and the log say when a repo is held.
 # -n prints the board and submits nothing. With no plan arguments, NEXT_PLANS (space-separated) is used.
 set -euo pipefail
 
@@ -35,6 +37,8 @@ STATE="$AGENTS_HOME/state"
 AGENT="${AGENT_BIN:-$HOME/.local/bin/agent}"
 INBOX_BIN="${INBOX_BIN:-$HOME/.local/bin/agent-inbox}"
 MAX="${NEXT_MAX:-${INBOX_MAX_ACTIVE:-4}}"
+MAX_OPEN="${NEXT_MAX_OPEN:-4}"
+[[ "$MAX_OPEN" =~ ^[0-9]+$ ]] || { echo "agent-next: NEXT_MAX_OPEN must be a number, got '$MAX_OPEN'" >&2; exit 1; }
 MAX_PROMPT=32768
 ID_RE='^[a-z0-9]+$'
 NAME_RE='^[a-z0-9][a-z0-9-]{0,39}$'
@@ -97,6 +101,10 @@ prs_for() {
 
 has_pr() {  # has_pr <repo> <id> <STATE>
   prs_for "$1" | awk -v s="$3" -v p="agent/$2-" '$1 == s && index($2, p) == 1 { f = 1 } END { exit !f }'
+}
+
+open_agent_prs() {  # open_agent_prs <repo>: how many open PRs come from agent/* branches
+  prs_for "$1" | awk '$1 == "OPEN" && index($2, "agent/") == 1 { n++ } END { print n + 0 }'
 }
 
 # Names (without extension) of files in <dir> matching <id>-*<ext>.
@@ -257,9 +265,22 @@ run_plan() {
   done
 
   (( dry )) && return 0
-  local free=$((MAX - $(active_count))) n prompt
+  local free=$((MAX - $(active_count))) n prompt open
+  local -A held=()
   for id in "${ids[@]}"; do
     [[ "${st[$id]}" == ready ]] || continue
+    # Backpressure: don't pile more work on a repo whose open PRs are waiting for review.
+    if (( MAX_OPEN > 0 )) && [[ ! -e "$TMP/gh-failed-${repo[$id]}" ]]; then
+      open="$(open_agent_prs "${repo[$id]}")"
+      if (( open >= MAX_OPEN )); then
+        if [[ -z "${held[${repo[$id]}]:-}" ]]; then
+          held[${repo[$id]}]=1
+          echo "holding ${repo[$id]}: $open open agent PRs (limit $MAX_OPEN); review or merge some first"
+          log "$plan holding ${repo[$id]}: $open open agent PRs (limit $MAX_OPEN)"
+        fi
+        continue
+      fi
+    fi
     # Never dispatch on a guess: if gh failed for the task's repo or a dep's repo, PR state is unknown.
     if [[ -e "$TMP/gh-failed-${repo[$id]}" ]]; then warn "$id: PR state unknown for ${repo[$id]}; not submitted"; continue; fi
     if (( free <= 0 )); then echo "at the cap of $MAX active agents; the rest wait for the next run"; break; fi

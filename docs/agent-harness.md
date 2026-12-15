@@ -345,6 +345,8 @@ Cards are read from the plan's default branch on `origin`, after a fetch of its 
 
 Each ready task becomes one `agent-inbox submit <repo> <name> <prompt>`. The prompt is a fixed preamble (task id, branch, "commit and stop, don't push", the final-message checklist), then the card, then the plan's `PLAN.md`. It must fit the inbox's 32 KB limit, or the task is skipped with a warning. Submissions stop at `NEXT_MAX` (default: the inbox cap of 4) minus active agents and pending requests.
 
+**Backpressure.** Review is the slow end, so `agent-next` also holds a repo that already has `NEXT_MAX_OPEN` (default 4; `0` turns it off) open `agent/*` PRs: no new tasks for it until some merge or close. The hold is printed and logged to `next.log`. Other repos in the plan keep flowing.
+
 If `gh` fails for a repo, nothing in that repo is submitted that run, because PR state is unknown. The inbox does all the validation and launching. Every submit is logged to `~/agents/next.log`, and `agent-notify` reports launch failures as usual.
 
 **Running it on a timer.** `scripts/install-next.sh` installs `agent-next.timer`, which runs every 10 minutes once `~/.config/agent-next.conf` sets `NEXT_PLANS=<plan> ...`. The loop is then: an agent finishes and notify pings you; you open the draft PR (`agent-inbox pr`) or, for a PR that touches CI, `agent pr`; you merge; within 10 minutes the tasks that merge unblocked are submitted. Run `agent clean` now and then to remove merged agents.

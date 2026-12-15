@@ -183,6 +183,24 @@ grep -q 'at the cap of 2' "$T/out" || fail "cap message missing"
 pass "cap: claimed requests without a result still count"
 rm -f "$A/inbox/claimed/z"*
 
+# Backpressure: open agent PRs in a repo hold that repo's new tasks, and only that repo's.
+rm -f "$A/inbox/requests/"*; : > "$T/ls"
+REPO=work prs "OPEN agent/q1-x" "OPEN agent/q2-x" "OPEN feature/not-an-agent" "MERGED agent/q3-x"
+NEXT_NO_FETCH=1 NEXT_MAX=9 NEXT_MAX_OPEN=2 "$NEXT" plan > "$T/out" 2>&1
+grep -q 'holding work: 2 open agent PRs (limit 2)' "$T/out" || fail "a repo at the open-PR limit should be held: $(cat "$T/out")"
+[[ ! -e "$A/inbox/requests/a3-third.env" ]] || fail "held repo got new tasks"
+grep -q 'holding work' "$A/next.log" || fail "hold should be logged"
+NEXT_NO_FETCH=1 NEXT_MAX=9 NEXT_MAX_OPEN=3 "$NEXT" plan > "$T/out" 2>&1
+[[ -f "$A/inbox/requests/a3-third.env" ]] || fail "below the limit (2 agent PRs of 3) should dispatch; non-agent and merged PRs don't count"
+rm -f "$A/inbox/requests/"*
+NEXT_NO_FETCH=1 NEXT_MAX=9 NEXT_MAX_OPEN=0 "$NEXT" plan > "$T/out" 2>&1
+[[ -f "$A/inbox/requests/a3-third.env" ]] || fail "NEXT_MAX_OPEN=0 means no limit"
+rm -f "$A/inbox/requests/"*
+NEXT_NO_FETCH=1 NEXT_MAX_OPEN=x "$NEXT" -n plan > /dev/null 2>"$T/err" && fail "bad NEXT_MAX_OPEN accepted"
+grep -q 'NEXT_MAX_OPEN must be a number' "$T/err" || fail "bad NEXT_MAX_OPEN message"
+REPO=work prs
+pass "backpressure: a repo with too many open agent PRs is held; other repos, merged and non-agent PRs are unaffected"
+
 # Oversized prompt.
 head -c 40000 /dev/zero | tr '\0' x > "$T/src/PLAN.md"
 git -C "$T/src" commit -qam big; git -C "$T/src" push -q "$T/origin.git" main
