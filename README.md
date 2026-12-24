@@ -22,6 +22,7 @@ It is reached over Tailscale and runs Claude Code agents, each in its own git wo
 | [`tests/inbox.sh`](tests/inbox.sh) | `agent-inbox` validation, launch, diff and PR rules, with a fake `agent`. |
 | [`tests/next.sh`](tests/next.sh) | `agent-next` board states, dispatch, cap, retries and gh failure, with a fake `gh` and `agent`. |
 | [`tests/review.sh`](tests/review.sh) | `agent-review` verdicts, test containers, PR text, limits and opt-in rules, with a fake `agent` and `podman`. |
+| [`tests/runtime.sh`](tests/runtime.sh) | The sandbox runtime limit: the `--timeout` flag, duration parsing, and timed-out vs idle-and-done vs early exit, with a fake `podman`. |
 | [`tests/notify.sh`](tests/notify.sh) | `agent-notify` event handling, rate limits and channels, with a fake sink and curl. |
 | [`docs/server-setup.md`](docs/server-setup.md) | Runbook: how the server was set up, in order, with the gotchas. |
 | [`docs/agent-harness.md`](docs/agent-harness.md) | How `agent` works: statuses, hooks, allowlist, limits, rough edges. |

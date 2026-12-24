@@ -23,18 +23,31 @@ TOKEN_SECRET="${AGENT_TOKEN_SECRET:-claude-oauth-token}"
 SANDBOX_CMD="${AGENT_SANDBOX_CMD:-claude --dangerously-skip-permissions}"
 SANDBOX_MEM="${AGENT_SANDBOX_MEM:-8g}"
 SANDBOX_CPUS="${AGENT_SANDBOX_CPUS:-8}"
+# Wall-clock limit for a sandbox container (seconds, or 90m / 8h; 0 = none). Podman enforces it (--timeout), so
+# it holds even if this script or the tmux session is gone. An agent that finishes and sits idle is reaped by it too.
+SANDBOX_MAX_RUNTIME="${AGENT_SANDBOX_MAX_RUNTIME:-8h}"
+MAX_RUNTIME_CEILING=2592000   # 30 days
+SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
 SB_FLAGS=(--userns=keep-id:uid=1000,gid=1000 --cap-drop=ALL --security-opt=no-new-privileges
           --memory="$SANDBOX_MEM" --cpus="$SANDBOX_CPUS" --pids-limit=2048 --tz=local)
 
 die() { echo "agent: $*" >&2; exit 1; }
 now() { date +%s; }
+parse_duration() {  # parse_duration <3600|90m|8h|0>: prints seconds; fails on anything else or over 30 days
+  local n
+  [[ "$1" =~ ^([0-9]{1,7})([smh]?)$ ]] || return 1
+  n=$((10#${BASH_REMATCH[1]}))
+  case "${BASH_REMATCH[2]}" in m) n=$((n * 60)) ;; h) n=$((n * 3600)) ;; esac
+  (( n <= MAX_RUNTIME_CEILING )) || return 1
+  echo "$n"
+}
 sess() { echo "agent-$1"; }
 
 usage() {
   cat <<'EOF'
 usage: agent <command>
 
-  new [--sandbox] [--edit | --file <path>] <repo> <name> [task... | -]
+  new [--sandbox [--max-runtime <90m|8h|0>]] [--edit | --file <path>] <repo> <name> [task... | -]
                                 worktree + tmux session + claude (task = first prompt).
                                 For long prompts: --edit writes it in $VISUAL/$EDITOR,
                                 --file reads it from a file, "-" reads it from stdin
@@ -168,8 +181,9 @@ sb_git_identity() {
 }
 
 new_sandbox() {
-  local repo="$1" repobase="$2" name="$3" branch="$4" base="$5" task="$6"
-  local clone="$WORK/$repobase-$name" dir="$STATE/$name.d" sha head url ident gname gemail
+  local repo="$1" repobase="$2" name="$3" branch="$4" base="$5" task="$6" max_runtime="${7:-$SANDBOX_MAX_RUNTIME}"
+  local clone="$WORK/$repobase-$name" dir="$STATE/$name.d" sha head url ident gname gemail secs
+  secs="$(parse_duration "$max_runtime")" || die "bad max runtime '$max_runtime': use seconds, 90m or 8h (0 = no limit; at most 30 days)"
   command -v podman >/dev/null || die "podman not found"
   podman image exists "$IMAGE" || die "image '$IMAGE' not found (run: agent image build)"
   podman secret exists "$TOKEN_SECRET" || die "secret '$TOKEN_SECRET' not found (run: agent token set)"
@@ -205,10 +219,13 @@ new_sandbox() {
     printf 'BASE_SHA=%q\n' "$sha"
     printf 'WORKTREE=%q\n' "$clone"
     printf 'STARTED=%q\n' "$(now)"
+    printf 'MAX_RUNTIME=%q\n' "$secs"
   } > "$STATE/$name.env"
   if [[ -n "$task" ]]; then printf 'working %s\n' "$(now)" > "$dir/status"; else printf 'done %s\n' "$(now)" > "$dir/status"; fi
 
-  local -a args=(podman run -it --rm --name "$(sess "$name")" "${SB_FLAGS[@]}"
+  local -a args=(podman run -it --rm --name "$(sess "$name")" "${SB_FLAGS[@]}")
+  if (( secs > 0 )); then args+=(--timeout "$secs"); fi
+  args+=(
     -v "$clone:/work:Z" -v "$dir:/agent-state:Z"
     --secret "$TOKEN_SECRET,type=env,target=CLAUDE_CODE_OAUTH_TOKEN"
     -e "AGENT_NAME=$name"
@@ -224,25 +241,31 @@ new_sandbox() {
     (umask 077; printf '%s' "$task" > "$dir/task")
     cmd+="\"\$(cat $(printf %q "$dir/task"))\""
   fi
+  # When the container ends, tell the host side how (see cmd_sandbox_exit). A literal $? for the tmux shell.
+  cmd+="; env AGENTS_HOME=$(printf %q "$AGENTS_HOME") $(printf %q "$SELF") sandbox-exit $(printf %q "$name") \$?"
   tmux new-session -d -s "$(sess "$name")" -c "$clone" "$cmd"
   tmux set-option -t "$(sess "$name")" remain-on-exit on >/dev/null
-  echo "started '$name' in a sandbox on $branch (base $base)"
+  local limit="no time limit"
+  if (( secs > 0 )); then limit="stops after $(human_age "$secs")"; fi
+  echo "started '$name' in a sandbox on $branch (base $base), $limit"
   echo "  clone:    $clone"
   echo "  watch:    agent attach $name   |   agent peek $name"
   echo "  when done: agent diff $name   |   agent pr $name"
 }
 
 cmd_new() {
-  local sandbox=0 edit=0 file=""
+  local sandbox=0 edit=0 file="" max_runtime=""
   while [[ "${1:-}" == -* && "${1:-}" != - ]]; do
     case "$1" in
       --sandbox|-s) sandbox=1; shift ;;
+      --max-runtime) [[ $# -ge 2 ]] || die "--max-runtime needs a duration (90m, 8h, seconds; 0 = no limit)"; max_runtime="$2"; shift 2 ;;
       --edit|-e) edit=1; shift ;;
       --file|-f) [[ $# -ge 2 ]] || die "$1 needs a path"; file="$2"; shift 2 ;;
       *) die "unknown option: $1" ;;
     esac
   done
-  [[ $# -ge 2 ]] || die "usage: agent new [--sandbox] [--edit | --file <path>] <repo> <name> [task... | -]"
+  [[ $# -ge 2 ]] || die "usage: agent new [--sandbox [--max-runtime <duration>]] [--edit | --file <path>] <repo> <name> [task... | -]"
+  [[ -z "$max_runtime" || "$sandbox" == 1 ]] || die "--max-runtime only applies to --sandbox agents"
   local spec="$1" name="$2"
   shift 2
   local task="$*"
@@ -281,7 +304,7 @@ cmd_new() {
     die "refusing: '$branch' is a protected branch; agents must work on their own branch"
   fi
   if [[ "$sandbox" == 1 ]]; then
-    new_sandbox "$repo" "$repobase" "$name" "$branch" "$base" "$task"
+    new_sandbox "$repo" "$repobase" "$name" "$branch" "$base" "$task" "${max_runtime:-$SANDBOX_MAX_RUNTIME}"
     return
   fi
   if git -C "$repo" show-ref --verify --quiet "refs/heads/$branch"; then
@@ -492,6 +515,28 @@ cmd_token() {
 }
 
 # Called by Claude Code hooks: agent hook <working|needs-you|done>
+# Run by the tmux session when a sandbox container ends: `agent sandbox-exit <name> <exit code>`. If the container
+# died at its runtime limit while the agent was still working or waiting on you, say so (status + event, which
+# agent-notify turns into a ping) instead of leaving a stale "working". A finished, idle agent being reaped by the
+# limit loses nothing and stays quiet. Anything else (a normal exit, an early crash) is not this script's business.
+cmd_sandbox_exit() {
+  local name="${1:-}" rc="${2:-0}" max elapsed word="" ts="" sf
+  [[ "$name" =~ ^[a-z0-9][a-z0-9-]*$ && "$rc" =~ ^[0-9]+$ ]] || return 0
+  [[ -f "$STATE/$name.env" ]] || return 0
+  load "$name"
+  if ! is_sandbox; then return 0; fi
+  max="${MAX_RUNTIME:-0}"
+  if [[ ! "$max" =~ ^[0-9]+$ ]] || (( max == 0 || rc == 0 )); then return 0; fi
+  elapsed=$(( $(now) - ${STARTED:-0} ))
+  if (( elapsed + 5 < max )); then return 0; fi
+  sf="$(status_file "$name")"
+  if [[ -f "$sf" ]]; then read -r word ts < "$sf" || true; fi
+  if [[ "$word" == done ]]; then return 0; fi
+  printf 'timed-out %s\n' "$(now)" > "$sf"
+  printf '%s %-14s %-10s %s\n' "$(date '+%F %T')" "$name" timed-out \
+    "stopped after $(human_age "$elapsed") (limit $(human_age "$max")) while $word; the clone is kept: agent diff $name" >> "$STATE/$name.d/events"
+}
+
 cmd_hook() {
   local event="${1:?}" name="${AGENT_NAME:-}" payload="" msg=""
   [[ -n "$name" && -d "$STATE" ]] || exit 0
@@ -665,6 +710,7 @@ case "${1:-}" in
   image)       shift; cmd_image "$@" ;;
   token)       shift; cmd_token "$@" ;;
   hook)        shift; cmd_hook "$@" ;;
+  sandbox-exit) shift; cmd_sandbox_exit "$@" ;;
   setup)       cmd_setup ;;
   update)      shift; cmd_update "$@" ;;
   ""|-h|--help|help) usage ;;

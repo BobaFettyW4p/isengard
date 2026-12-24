@@ -6,7 +6,7 @@ leaving it alone are the same thing: attach to look, detach to walk away. 2 to 4
 ## Commands
 
 ```
-agent new [--sandbox] [--edit | --file <path>] <repo> <name> [task... | -]
+agent new [--sandbox [--max-runtime <dur>]] [--edit | --file <path>] <repo> <name> [task... | -]
                                     new agent; task becomes the first prompt. For long prompts:
                                     --edit opens $VISUAL/$EDITOR, --file reads a file, "-" reads stdin
 agent ls                            status, age and last output line for every agent
@@ -15,7 +15,7 @@ agent attach <name>                 attach to the tmux session (detach: Ctrl-b d
 agent diff <name>                   commits and changes on the agent's branch
 agent push <name>                   push the agent's branch using the host's GitHub login
 agent pr <name> [gh args]           push, then open a PR against the default branch
-agent log [n]                       recent needs-you / done events
+agent log [n]                       recent needs-you / done / timed-out events
 agent rm <name> [--force]           stop it, remove the worktree, keep the branch
 agent clean [-n] [name...]          after a merge: remove agents whose PR is merged and delete their branch
 agent setup                         create ~/agents, default allowlist, install hooks and pstack
@@ -164,6 +164,22 @@ identity it refuses to start rather than launching an agent that can't commit.
 **Status and events** come from `agent-hook` inside the image (the same hooks as v0), writing to
 `~/agents/state/<name>.d/`, which `ls` and `log` read.
 
+**Runtime limit.** A sandbox container is stopped after `AGENT_SANDBOX_MAX_RUNTIME` (default **8h**; seconds, `90m` or `8h`; `0` =
+no limit; at most 30 days), or per agent with `agent new --sandbox --max-runtime <dur>`. Podman enforces it
+(`podman run --timeout`), so it holds even if `agent`, tmux or the host's user session is gone, and an agent that finished
+and is sitting idle is reaped by it too (its memory and CPU come back). The limit is recorded as `MAX_RUNTIME=` in
+`state/<name>.env`. When the container ends, the tmux session runs `agent sandbox-exit <name> <exit code>`:
+
+- killed at the limit while `working` or `needs-you`: the status becomes `timed-out` (so it is not left as a stale
+  `working`, which would also trip the "may be stuck" ping), a `timed-out` event is written, and `agent-notify` sends
+  a high-priority "hit its time limit". The clone and any commits are kept: `agent diff <name>`, then `agent pr` or
+  start a follow-up. `agent-review` does not review it, because it did not finish;
+- reaped at the limit after it had finished (`done`): nothing is lost, so nothing is said, and `agent-review` still reviews
+  it (an `exited` agent whose last status was `done` counts as finished);
+- any other end (a clean exit, a crash or out-of-memory kill well before the limit): not a timeout, no event.
+
+`ls` shows a stopped agent as `exited`, whichever way it ended; `agent log` and the status file say why.
+
 **Known limits of v1:**
 
 - **Network is open** so installs and research work. A prompt-injected agent could send out anything it can
@@ -202,7 +218,11 @@ use either.
 ## Testing
 
 `tests/sandbox.sh` runs a scripted fake agent in a real container and checks isolation, hooks, bundle pull-back,
-push (to a local bare origin) and teardown. It needs the image built.
+push (to a local bare origin) and teardown, plus a real container that is killed at `--max-runtime` and reported as
+`timed-out`. It needs the image built.
+
+`tests/runtime.sh` covers the runtime limit with a fake `podman` and a real tmux: the `--timeout` flag and duration parsing,
+and what `agent sandbox-exit` does for a timeout, an idle finished agent, an early kill and a clean exit.
 
 `tests/lifecycle.sh` drives a fake agent through working, needs-you and done in a temp `AGENTS_HOME`, and checks the
 worktree, branch, allowlist, statuses, idle-reminder handling, event log, `peek`, and `rm` (dirty refusal and `--force`).
@@ -288,6 +308,7 @@ so you do not have to poll `agent ls` from a phone:
 | `PR opened: <task>` | an inbox `pr` request succeeded; the body is the PR URL |
 | `PR failed` / `PR refused` / `PR needs your review` (high) | the inbox `pr` outcomes that need you |
 | `Launch failed: <task>` | an inbox launch was rejected or failed (successful launches are silent) |
+| `<task>: hit its time limit` (high) | a `timed-out` event: a sandbox agent was still working or waiting on you when it reached its runtime limit |
 | `CI failed: <task>` (high) | every check on an inbox-opened PR has finished and one failed. The body is the failing job names, the first error and where the log is |
 | `CI green: <task>` | every check on the PR passed: ready for your review |
 

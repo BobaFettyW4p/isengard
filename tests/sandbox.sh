@@ -141,6 +141,21 @@ cmp -s "$AGENTS_HOME/state/longsb.d/long.out" <(printf '%s' "$payload") || fail 
 [[ ! -e "$AGENTS_HOME/state/longsb.d" ]] || fail "longsb state not removed"
 pass "sandbox: a 40 KB task arrives intact"
 
+# The runtime limit is enforced by podman itself (--timeout): a container still running at the limit is killed and
+# removed, and the tmux session reports it. The agent was "working", so this is a timeout, not a quiet reap.
+out="$("$A" new --sandbox --max-runtime 5 "$T/repo" sblimit 'agent-hook working; sleep 120' 2>&1)" || fail "agent new --max-runtime: $out"
+grep -q "stops after 5s" <<<"$out" || fail "start message should name the limit: $out"
+for i in $(seq 1 80); do
+  [[ "$(awk '{ print $1 }' "$AGENTS_HOME/state/sblimit.d/status" 2>/dev/null)" == timed-out ]] && break
+  sleep 0.5
+done
+[[ "$(awk '{ print $1 }' "$AGENTS_HOME/state/sblimit.d/status")" == timed-out ]] || fail "no timeout after the limit: $(cat "$AGENTS_HOME/state/sblimit.d/status")"
+podman container exists "agent-sblimit" && fail "container outlived its runtime limit"
+grep -q 'timed-out' "$AGENTS_HOME/state/sblimit.d/events" || fail "no timed-out event"
+"$A" log | grep -q 'timed-out' || fail "timed-out event not in agent log"
+"$A" rm sblimit --force >/dev/null || fail "rm sblimit failed"
+pass "sandbox: a container still working at --max-runtime is killed and reported as timed-out"
+
 "$A" rm "$NAME" --force >/dev/null || fail "rm --force failed"
 [[ ! -d "$clone" ]] || fail "clone not removed"
 [[ ! -e "$AGENTS_HOME/state/$NAME.d" ]] || fail "state dir not removed"

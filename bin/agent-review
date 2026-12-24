@@ -191,8 +191,8 @@ read_state() {
 
 # ---- finished agents --------------------------------------------------------------------------------
 
-# Prints "<task> <stamp>" for each agent that is done. Once an agent's tmux session is gone, `agent ls`
-# says "gone", so fall back to the status file its hook wrote ("done <epoch>"). That file is
+# Prints "<task> <stamp>" for each agent that is done. Once an agent's tmux session is gone (or its container has
+# ended, e.g. at the runtime limit: "exited"), `agent ls` says so, so fall back to the status file its hook wrote ("done <epoch>"). That file is
 # agent-writable: it can only decide whether we look at a branch (and when we look again), never what
 # the review concludes, and the stamp is only a key for "have I reviewed this finish already".
 done_agents() {
@@ -201,7 +201,7 @@ done_agents() {
     [[ "$name" =~ $NAME_RE ]] || continue
     sf="$STATE/$name.d/status"; word="" ts=""
     if [[ -f "$sf" && ! -L "$sf" ]]; then IFS=' ' read -r word ts < "$sf" || true; fi
-    [[ "$status" == gone && "$word" == done ]] && status=done
+    [[ ( "$status" == gone || "$status" == exited ) && "$word" == done ]] && status=done
     [[ "$status" == done ]] || continue
     [[ "$ts" =~ ^[0-9]+$ ]] || ts=0
     printf '%s %s\n' "$name" "$ts"
