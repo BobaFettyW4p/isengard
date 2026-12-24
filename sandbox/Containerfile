@@ -1,8 +1,19 @@
 # Sandbox image for unattended Claude Code agents.
 # Holds the toolchain only: no host secrets, no git credentials, no ssh client.
+#
+# Versions are pinned so a rebuild gives the same image, and a new Claude Code release (which runs here with
+# no permission prompts) is something you choose, not something that arrives with the next `agent image build`.
+# To bump one: change the default below, rebuild, run tests/sandbox.sh and one real agent, then commit.
+# Not pinned: the node base image (a floating tag, so security patches arrive) and the pstack plugin (see below).
+ARG UV_VERSION=0.14.0
+
+FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv
+
 FROM docker.io/library/node:22-trixie-slim
 
-ARG CLAUDE_CODE_VERSION=latest
+# 2.1.332 is the release the sandbox ran 14 agents on before it was pinned (2026-12-23); npm has newer ones.
+ARG CLAUDE_CODE_VERSION=2.1.332
+LABEL org.isengard.claude-code-version="${CLAUDE_CODE_VERSION}"
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
@@ -10,7 +21,7 @@ RUN apt-get update \
       python3 python3-venv python3-pip \
  && rm -rf /var/lib/apt/lists/*
 
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/
+COPY --from=uv /uv /uvx /usr/local/bin/
 
 RUN npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
  && npm cache clean --force
