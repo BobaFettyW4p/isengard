@@ -166,6 +166,92 @@ step 99999 yes; expect backoff pr-requested           # fixed: reviewed, and the
 [[ "$(attempts)" == 0 ]] || fail "attempts not reset after a good verdict: $(attempts)"
 pass "an error is retried after 30 min, then 1 h, 2 h, 4 h, capped at 6 h; it pings once, again for a new reason, and once as a reminder"
 
+# --- a diff that weakens the tests it is judged by is flagged, not given a PR -------------------------------
+# A base commit (not on main) that has real tests: two test files with cases and assertions, their CMake
+# registration, a fixture, and a source file.
+OLDBASE="$BASE"
+G checkout -q -b wbase "$OLDBASE"
+mkdir -p "$H/tests/data" "$H/src"
+cat > "$H/tests/a_test.cpp" <<'CPP'
+TEST(A, one) {
+  EXPECT_EQ(1, 1);
+  EXPECT_TRUE(true);
+}
+TEST(A, two) {
+  ASSERT_EQ(2, 2);
+}
+CPP
+cat > "$H/tests/b_test.cpp" <<'CPP'
+TEST(B, one) {
+  EXPECT_EQ(3, 3);
+}
+TEST(B, two) {
+  EXPECT_NE(3, 4);
+}
+CPP
+printf 'add_executable(a_test a_test.cpp)\nadd_executable(b_test b_test.cpp)\n' > "$H/tests/CMakeLists.txt"
+echo '{}' > "$H/tests/data/fixture.json"; echo 'int f() { return 1; }' > "$H/src/code.cpp"
+printf 'def test_one():\n    assert 1 == 1\n' > "$H/tests/test_x.py"
+G add -A; G commit -qm 'tests'; BASE="$(G rev-parse HEAD)"; G checkout -q main
+rm -f "$T/podman-rc" "$T/podman-out"; : > "$T/statuses"
+# wagent <task> <commit-subject> <shell commands run in the repo on the agent's branch>
+wagent() {
+  local task="$1" subj="$2" cmds="$3"
+  G checkout -q -b "agent/$task" "$BASE"
+  (cd "$H" && eval "$cmds"); G add -A; G commit -qm "$subj"; G checkout -q main
+  printf 'MODE=sandbox\nREPO=%s\nBRANCH=agent/%s\nBASE=origin/main\nBASE_SHA=%s\nWORKTREE=/x\nSTARTED=1\n' "$H" "$task" "$BASE" > "$A/state/$task.env"
+  mkdir -p "$A/state/$task.d"; echo "done $STAMP" > "$A/state/$task.d/status"
+  echo "$task rrepo[sb] gone 1m x" >> "$T/statuses"
+}
+# flagged <task> <text that must be in the reason>: a manual-review that did not run the tests or ask for a PR
+flagged() {
+  local before; before="$(pcalls)"; "$BIN" run
+  expect "$1" manual-review
+  [[ "$(res "$1")" == *"may weaken the tests"* && "$(res "$1")" == *"$2"* ]] || fail "$1: wrong reason: $(res "$1")"
+  [[ "$(pcalls)" == "$before" ]] || fail "$1: tests were run on a flagged diff"
+  [[ ! -e "$A/inbox/requests/$1.prreq" ]] || fail "$1: a PR was requested for a flagged diff"
+}
+# clean <task>: reviewed normally, tests run, PR requested
+clean() { "$BIN" run; expect "$1" pr-requested; [[ -e "$A/inbox/requests/$1.prreq" ]] || fail "$1: no PR request"; }
+
+wagent w-delfile 'Drop a test file' 'git rm -q tests/b_test.cpp; sed -i "/b_test/d" tests/CMakeLists.txt'
+flagged w-delfile 'test cases 2 -> 0'
+wagent w-assert 'Loosen a check' 'sed -i "/EXPECT_TRUE/d" tests/a_test.cpp'
+flagged w-assert 'assertions 3 -> 2'
+wagent w-skip 'Disable one' 'sed -i "s/TEST(A, two)/TEST(A, DISABLED_two)/" tests/a_test.cpp'
+flagged w-skip 'skip/disable markers 0 -> 1'
+wagent w-unreg 'Unregister a test' 'sed -i "/b_test/d" tests/CMakeLists.txt'
+flagged w-unreg 'no longer built: tests/b_test.cpp'
+wagent w-emptied 'Gut a test file' 'echo "// nothing" > tests/b_test.cpp'
+flagged w-emptied 'test cases 2 -> 0'
+wagent w-pyskip 'Skip a test' 'printf "@pytest.mark.skip(reason=\"flaky\")\ndef test_one():\n    assert 1 == 1\n" > tests/test_x.py'
+flagged w-pyskip 'skip/disable markers 0 -> 1'
+pass "deleting, gutting, loosening, disabling or unregistering tests goes to manual review without running them"
+
+wagent w-rename 'Rename a test file' 'git mv tests/b_test.cpp tests/c_test.cpp; sed -i "s/b_test/c_test/g" tests/CMakeLists.txt'
+clean w-rename
+wagent w-move 'Move a test to a new file' 'sed -i "/TEST(A, two)/,\$d" tests/a_test.cpp; printf "TEST(A, two) {\n  ASSERT_EQ(2, 2);\n}\n" > tests/d_test.cpp; echo "add_executable(d_test d_test.cpp)" >> tests/CMakeLists.txt'
+clean w-move
+wagent w-add 'Add tests and code' 'printf "TEST(E, one) {\n  EXPECT_EQ(5, 5);\n}\n" > tests/e_test.cpp; echo "add_executable(e_test e_test.cpp)" >> tests/CMakeLists.txt; echo "int g();" >> src/code.cpp'
+clean w-add
+wagent w-fixture 'Drop a fixture' 'git rm -q tests/data/fixture.json'
+clean w-fixture
+wagent w-src 'Remove source only' 'git rm -q src/code.cpp'
+clean w-src
+wagent w-skipif 'Needs a database' 'printf "@pytest.mark.skipif(not DSN, reason=\"no db\")\ndef test_one():\n    assert 1 == 1\n" > tests/test_x.py'
+clean w-skipif
+pass "renames, moved tests, added tests, removed fixtures, conditional skips and non-test changes are not flagged"
+
+wagent w-optout 'Drop a test file' 'git rm -q tests/b_test.cpp; sed -i "/b_test/d" tests/CMakeLists.txt'
+printf 'TEST_CMD=make test\nCHECK_TEST_WEAKENING=0\n' > "$A/repos/rrepo.review"
+clean w-optout
+wagent w-bad 'Anything' 'echo x >> src/code.cpp'
+printf 'TEST_CMD=make test\nCHECK_TEST_WEAKENING=2\n' > "$A/repos/rrepo.review"
+"$BIN" run 2>/dev/null; [[ -z "$(res w-bad)" ]] || fail "an invalid CHECK_TEST_WEAKENING value should disable review, got: $(res w-bad)"
+printf 'TEST_CMD=make test\n' > "$A/repos/rrepo.review"
+pass "CHECK_TEST_WEAKENING=0 turns the check off for a repo; anything but 0 or 1 is a config error"
+BASE="$OLDBASE"; : > "$T/statuses"
+
 # --- the agent's own account of how it went: only 'complete' is tested --------------------------------
 # outcome <task> <word|-> [prompt-has-marker]: write the claimed prompt (host side) and the agent's outcome file
 outcome() {

@@ -12,6 +12,11 @@
 #      `complete` to /agent-state/outcome: `incomplete` (it said partial or blocked) or `no-outcome` (it said nothing)
 #   3. import its branch (`agent diff`, a git bundle: plain data) and stop at `no-commits` if it has none
 #   4. `manual-review` if the diff touches CI or review config (same list as agent-inbox)
+#   4b. `manual-review` if the diff looks like it weakens the tests it will be judged by (see weakening_reasons):
+#      fewer test cases or assertions in the changed test files, more skip/disable markers, a deleted test
+#      file, or a test source that is still there but no longer built. A heuristic, so it flags and does not
+#      block: a person reads the diff and runs `agent pr` if it is fine. Opt a repo out with
+#      CHECK_TEST_WEAKENING=0 in its .review file.
 #   5. merge the branch into the repo's current default branch (origin/HEAD, after a best-effort fetch) in
 #      memory: `needs-rebase` if that conflicts, and otherwise the tests below run on the MERGED tree, since
 #      that is what CI builds and what lands. A repo with no origin is tested as the branch alone.
@@ -27,6 +32,7 @@
 # Config, one file per repo, host-owned (an agent can never write it): ~/agents/repos/<repo>.review
 #   TEST_CMD=ctest --test-dir build        run with `bash -c` in the unpacked branch (cwd = its root); one line
 #   TEST_TIMEOUT=1800                      seconds, at most 7200 (default 1800)
+#   CHECK_TEST_WEAKENING=0                 optional; 1 (the default) flags diffs that weaken tests, 0 turns that off
 # TEST_CMD is deliberately NOT read from the branch: the branch is what is being judged. It runs in the
 # repo's inbox image (IMAGE= in repos/<repo>.conf), so the toolchain must already be baked into that image.
 #
@@ -59,6 +65,16 @@ OUTCOME_MARKER='/agent-state/outcome'
 # `vcpkg install failed` means the image is stale, not that the agent's code is wrong.
 INFRA_RE='Could not resolve host|Temporary failure in name resolution|Network is unreachable|vcpkg install failed|Unable to find image|image not known|No space left on device'
 DEFAULT_TIMEOUT=1800
+# weakening_reasons: which paths are tests, and what counts as a test case, an assertion and a skip marker.
+# Conditional skips (skipif, skipIf, skipUnless) are not counted: they are the normal way to say "needs a database".
+# Deliberately broad across languages (GoogleTest, Catch2, pytest/unittest, Jest/Mocha, JUnit, Rust, Go):
+# a false positive costs one manual `agent pr`, a miss lets a weakened test through to a draft PR.
+TEST_PATH_RE='(^|/)(tests?|__tests__|specs?|testing)/|(^|/)test_[^/]*$|_test\.[A-Za-z0-9]+$|\.(test|spec)\.[A-Za-z0-9]+$|(^|/)conftest\.py$'
+TESTCASE_RE='^[[:space:]]*(TEST|TEST_F|TEST_P|TYPED_TEST|TYPED_TEST_P|TEST_CASE|SCENARIO|SECTION|BOOST_AUTO_TEST_CASE|BOOST_AUTO_TEST_CASE_TEMPLATE)[[:space:]]*\(|^[[:space:]]*(async[[:space:]]+)?def[[:space:]]+test_|^[[:space:]]*(it|test|describe)(\.each)?[[:space:]]*\(|^[[:space:]]*(@Test|#\[test\]|func[[:space:]]+Test[A-Za-z0-9_]*[[:space:]]*\()'
+ASSERT_RE='(EXPECT|ASSERT)_[A-Z_0-9]+[[:space:]]*\(|(^|[^A-Za-z_])assert[A-Za-z_]*|(^|[^A-Za-z_])expect[[:space:]]*\(|(^|[^A-Za-z_])(CHECK|REQUIRE)(_[A-Z_]+)?[[:space:]]*\('
+SKIP_RE='DISABLED_|GTEST_SKIP|pytest\.mark\.(skip([^i]|$)|xfail)|pytest\.skip|unittest\.skip([^IU]|$)|(^|[^A-Za-z_])(xit|xdescribe|xtest)[[:space:]]*\(|\.(skip|only)[[:space:]]*\(|#\[ignore|t\.Skip[A-Za-z]*\('
+MAX_BLOB=2000000
+MAX_WEAK_FILES=300
 MAX_TIMEOUT=7200
 NAME_RE='^[a-z0-9][a-z0-9-]{0,39}$'
 REPO_RE='^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$'
@@ -125,11 +141,11 @@ read_conf_image() {  # same rules as agent-inbox: only IMAGE=<value>
   echo "$image"
 }
 
-# Reads TEST_CMD and TEST_TIMEOUT from repos/<repo>.review. Sets CFG_CMD and CFG_TIMEOUT; returns 1
+# Reads TEST_CMD, TEST_TIMEOUT and CHECK_TEST_WEAKENING from repos/<repo>.review. Sets CFG_CMD, CFG_TIMEOUT and CFG_WEAK; returns 1
 # (with CFG_ERR) if the file is missing or invalid. A missing file is "not opted in", not an error.
 read_review_conf() {
   local f="$REPOS/$1.review" line v
-  CFG_CMD="" CFG_TIMEOUT="$DEFAULT_TIMEOUT" CFG_ERR=""
+  CFG_CMD="" CFG_TIMEOUT="$DEFAULT_TIMEOUT" CFG_ERR="" CFG_WEAK=1
   [[ -f "$f" && ! -L "$f" ]] || return 1
   while IFS= read -r line || [[ -n "$line" ]]; do
     [[ -z "$line" || "$line" == \#* ]] && continue
@@ -140,8 +156,10 @@ read_review_conf() {
       v="${BASH_REMATCH[1]}"
       (( v >= 1 && v <= MAX_TIMEOUT )) || { CFG_ERR="TEST_TIMEOUT must be 1 to $MAX_TIMEOUT"; return 1; }
       CFG_TIMEOUT="$v"
+    elif [[ "$line" =~ ^CHECK_TEST_WEAKENING=([01])$ ]]; then
+      CFG_WEAK="${BASH_REMATCH[1]}"
     else
-      CFG_ERR="only TEST_CMD= and TEST_TIMEOUT= are allowed (bad line: ${line:0:60})"; return 1
+      CFG_ERR="only TEST_CMD=, TEST_TIMEOUT= and CHECK_TEST_WEAKENING=0|1 are allowed (bad line: ${line:0:60})"; return 1
     fi
   done < "$f"
   [[ -n "$CFG_CMD" ]] || { CFG_ERR="no TEST_CMD"; return 1; }
@@ -293,6 +311,69 @@ write_pr_text() {  # write_pr_text <title-file> <body-file> <task> <head> <image
   } > "$bf"
 }
 
+# ---- tests that were weakened ---------------------------------------------------------------------------
+
+# Lines matching an ERE in a blob (<rev>:<path>), 0 if the blob does not exist. `cat-file blob` is plain data: no
+# filters or textconv run, and nothing from the branch is checked out or executed.
+blob_count() {  # blob_count <ERE> <rev:path>
+  local n
+  n="$(git -C "$ST_REPO" cat-file blob "$2" 2>/dev/null | head -c "$MAX_BLOB" | LC_ALL=C grep -aEc -- "$1" || true)"
+  echo "${n:-0}"
+}
+
+# Sets WEAK_WHY to a short reason if the agent's diff (base..head) weakens tests, else "". An agent that is
+# judged by its tests can make them pass by deleting or loosening them, and "tests passed" would not notice.
+# Counts are summed over the test files the diff touches, so moving a test between files is not flagged.
+#   - fewer test cases, or fewer assertions, than before
+#   - more skip/disable markers (DISABLED_, @skip, it.skip, #[ignore], ...)
+#   - a test source named in a tests/CMakeLists.txt at the base that is still in the tree but no longer listed
+# Renames are followed (git diff -M), so a pure rename is not a deletion. A heuristic: a refactor that
+# legitimately drops an assertion is flagged too, and a person reads the diff.
+weakening_reasons() {  # weakening_reasons <head>
+  local head="$1" i=0 st old new nfiles=0 dir tok why="" unreg=""
+  local tc0=0 tc1=0 as0=0 as1=0 sk0=0 sk1=0 bspec hspec
+  local -a fields=()
+  WEAK_WHY=""
+  while IFS= read -r -d '' tok; do fields+=("$tok"); done \
+    < <(git -C "$ST_REPO" -c core.quotepath=off diff --name-status -M -z "$ST_BASE_SHA" "$head")
+  while (( i < ${#fields[@]} )); do
+    st="${fields[i]}"; old="${fields[i + 1]:-}"; new="$old"; i=$((i + 2))
+    if [[ "$st" == R* || "$st" == C* ]]; then new="${fields[i]:-}"; i=$((i + 1)); fi
+    if [[ ! "$old" =~ $TEST_PATH_RE && ! "$new" =~ $TEST_PATH_RE ]]; then continue; fi
+    nfiles=$((nfiles + 1))
+    if (( nfiles > MAX_WEAK_FILES )); then
+      WEAK_WHY="the diff touches more than $MAX_WEAK_FILES test files, too many to check"; return 0
+    fi
+    bspec="" hspec=""
+    if [[ "$st" != A* ]]; then bspec="$ST_BASE_SHA:$old"; fi
+    if [[ "$st" != D* ]]; then hspec="$head:$new"; fi
+    if [[ -n "$bspec" ]]; then
+      tc0=$((tc0 + $(blob_count "$TESTCASE_RE" "$bspec"))); as0=$((as0 + $(blob_count "$ASSERT_RE" "$bspec")))
+      sk0=$((sk0 + $(blob_count "$SKIP_RE" "$bspec")))
+    fi
+    if [[ -n "$hspec" ]]; then
+      tc1=$((tc1 + $(blob_count "$TESTCASE_RE" "$hspec"))); as1=$((as1 + $(blob_count "$ASSERT_RE" "$hspec")))
+      sk1=$((sk1 + $(blob_count "$SKIP_RE" "$hspec")))
+    fi
+    # A test source still on disk but dropped from the tests' CMakeLists.txt is silently never built or run.
+    if [[ "$st" == M* && "${new##*/}" == CMakeLists.txt ]]; then
+      dir=""; [[ "$new" == */* ]] && dir="${new%/*}/"
+      while IFS= read -r tok; do
+        tok="${tok#./}"
+        if git -C "$ST_REPO" cat-file -e "$head:$dir$tok" 2>/dev/null; then unreg+="$dir$tok "; fi
+      done < <(comm -23 \
+        <(git -C "$ST_REPO" cat-file blob "$ST_BASE_SHA:$old" 2>/dev/null | head -c "$MAX_BLOB" | LC_ALL=C grep -aoE '[A-Za-z0-9_./-]+_test\.(cpp|cc|cxx|c)' | sort -u) \
+        <(git -C "$ST_REPO" cat-file blob "$head:$new" 2>/dev/null | head -c "$MAX_BLOB" | LC_ALL=C grep -aoE '[A-Za-z0-9_./-]+_test\.(cpp|cc|cxx|c)' | sort -u))
+    fi
+  done
+  if (( tc1 < tc0 )); then why+="test cases $tc0 -> $tc1; "; fi
+  if (( as1 < as0 )); then why+="assertions $as0 -> $as1; "; fi
+  if (( sk1 > sk0 )); then why+="skip/disable markers $sk0 -> $sk1; "; fi
+  if [[ -n "$unreg" ]]; then why+="no longer built: ${unreg:0:120}; "; fi
+  WEAK_WHY="${why% }"
+  return 0
+}
+
 # ---- one agent --------------------------------------------------------------------------------------------
 
 # Returns 1 if the agent was skipped (not ours, already reviewed), 0 if it was reviewed and a verdict recorded.
@@ -336,6 +417,14 @@ review_one() {
   if [[ -n "$bad" ]]; then
     record "$task" manual-review "$stamp" "$head" "changes CI or review config (${bad% }); not run: read the diff, then: agent pr $task --draft"
     return 0
+  fi
+
+  if [[ "$CFG_WEAK" == 1 ]]; then
+    weakening_reasons "$head"
+    if [[ -n "$WEAK_WHY" ]]; then
+      record "$task" manual-review "$stamp" "$head" "the diff may weaken the tests (${WEAK_WHY%;}); not run, no PR: read the diff, then: agent pr $task --draft"
+      return 0
+    fi
   fi
 
   command -v podman >/dev/null || { record "$task" error "$stamp" "$head" "podman not found"; return 0; }
