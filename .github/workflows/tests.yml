@@ -54,3 +54,21 @@ jobs:
       - uses: actions/checkout@v4
       - name: Run agent-next test
         run: bash tests/next.sh
+
+  runtime:
+    runs-on: ubuntu-latest
+    env:
+      AGENT_NO_SCOPE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tmux
+      - name: Run runtime-limit test
+        run: bash tests/runtime.sh
+
+  review:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run agent-review test
+        run: bash tests/review.sh

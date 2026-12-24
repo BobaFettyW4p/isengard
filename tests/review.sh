@@ -252,6 +252,15 @@ printf 'TEST_CMD=make test\n' > "$A/repos/rrepo.review"
 pass "CHECK_TEST_WEAKENING=0 turns the check off for a repo; anything but 0 or 1 is a config error"
 BASE="$OLDBASE"; : > "$T/statuses"
 
+# --- a finished agent whose container has ended (e.g. at the runtime limit) is still reviewed ------------------
+mkagent exited-done exited 'Finished, then reaped' src/ex.py
+"$BIN" run; expect exited-done pr-requested
+mkagent exited-work exited 'Killed mid-work' src/ex2.py; echo "timed-out 1000" > "$A/state/exited-work.d/status"
+before="$(pcalls)"; "$BIN" run
+[[ -z "$(res exited-work)" && "$(pcalls)" == "$before" ]] || fail "an agent that timed out while working was reviewed: $(res exited-work)"
+: > "$T/statuses"
+pass "an exited agent whose last status was done is reviewed; one that timed out mid-work is left for a person"
+
 # --- the agent's own account of how it went: only 'complete' is tested --------------------------------
 # outcome <task> <word|-> [prompt-has-marker]: write the claimed prompt (host side) and the agent's outcome file
 outcome() {

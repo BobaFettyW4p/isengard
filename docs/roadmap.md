@@ -38,7 +38,7 @@ Built: `agent new --sandbox` (see [agent-harness.md](agent-harness.md#sandbox-mo
 
 - **Prompt injection** from web pages and dependency READMEs: keep unattended agents away from secrets and from the Samba-mounted data; mount it read-only where needed.
 - **Blast radius:** nothing an agent pushes reaches `main` without review (branch protection).
-- **Cost:** unattended means nobody is watching the meter; use turn and runtime limits.
+- **Cost:** unattended means nobody is watching the meter. Sandbox agents now stop at a runtime limit (8h by default, `--max-runtime`); a turn or token limit is still to do, and four agents share one subscription's usage.
 
 ## Open questions
 

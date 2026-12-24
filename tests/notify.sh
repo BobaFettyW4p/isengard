@@ -49,6 +49,11 @@ before="$(n)"; ev t1 t1 done; once
 [[ "$(n)" == "$before" ]] || fail "a duplicate within 30 s was sent"
 pass "duplicates within 30 s are dropped"
 
+mkagent t1b; : > "$A/state/t1b.d/events"; once
+ev t1b t1b timed-out 'stopped after 8h (limit 8h) while working; the clone is kept: agent diff t1b'; once
+tail -1 "$GOT" | grep -q '^timed-out|t1b: hit its time limit|stopped after 8h (limit 8h) while working' || fail "timed-out: $(tail -1 "$GOT")"
+pass "a timed-out event notifies, with the agent's message"
+
 # partial line: not read until it is complete
 mkagent t2; : > "$A/state/t2.d/events"; once
 printf '2026-11-27 10:00:00 t2 done' >> "$A/state/t2.d/events"; before="$(n)"; once
