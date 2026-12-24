@@ -371,6 +371,7 @@ Opt a repo in with `~/agents/repos/<repo>.review` (host-owned, parsed never sour
 ```
 TEST_CMD=ctest --test-dir build        # bash -c, cwd = the branch root, one line
 TEST_TIMEOUT=1800                      # seconds, at most 7200
+CHECK_TEST_WEAKENING=1                 # optional: 0 turns off the weakened-tests flag (below); default 1
 ```
 
 `TEST_CMD` comes from this file and never from the branch, because the branch is what is being judged. It runs in
@@ -385,7 +386,7 @@ Verdicts (`review/results/<task>.result`, one line each in `review/log`, test ou
 |---|---|---|
 | `pr-requested` | Tests passed; a draft PR was requested from `agent-inbox` (it reports the PR itself) | no |
 | `tests-failed` | Non-zero exit or timeout; no PR | yes |
-| `manual-review` | The diff touches CI or review config; its code is not run | yes |
+| `manual-review` | The diff touches CI or review config, or looks like it weakens the tests (below); nothing is run | yes |
 | `no-commits` | The agent finished without committing anything | no |
 | `incomplete` | The agent wrote `partial` or `blocked` to `/agent-state/outcome`; its code is not run, no PR | yes |
 | `needs-rebase` | The branch conflicts with the repo's default branch (`origin/HEAD`, fetched just before); not run, no PR | yes |
@@ -409,6 +410,20 @@ stays out of `review/log`, so there is no ping, apart from one reminder at the f
 different reason pings again. A good verdict, or the agent finishing again, resets the count. (One stale vcpkg cache once
 produced 65 identical errors and pings for a single task.)
 
+**Weakened tests.** The tests only mean something if the agent didn't change them to pass. Before running anything, `agent-review`
+compares the test files the diff touches (paths under `test/`, `tests/`, `spec/`, `__tests__/`, `test_*`, `*_test.*`,
+`*.test.*`, `*.spec.*`) between the commit the agent started from and its branch, with plain `git cat-file` reads, so nothing
+from the branch is checked out or run. It sends the branch to `manual-review`, with the counts in the reason, if the touched
+test files have **fewer test cases** (`TEST(`, `def test_`, `it(`, `@Test`, `#[test]`, `func TestX(` ...), **fewer assertions**
+(`EXPECT_*`, `ASSERT_*`, `assert`, `expect(`, `CHECK`, `REQUIRE`), or **more skip markers** (`DISABLED_`, `GTEST_SKIP`,
+`@pytest.mark.skip`, `it.skip`, `.only(`, `#[ignore]`, `t.Skip` ...); or if a `*_test.cpp` named in a `tests/CMakeLists.txt` at the
+base is still in the tree but no longer listed there (never built, never run). Totals are summed over the touched files, so a
+test moved to another file, a rename, a deleted fixture or a new test file is not flagged. Conditional skips (`skipif`,
+`skipIf`, `skipUnless`) don't count. It is a heuristic and errs toward flagging: a refactor that legitimately drops an
+assertion is flagged too, and you read the diff and run `agent pr <task> --draft` if it is fine. It does not stop a human
+or an `agent-inbox pr` request from a launcher session, which never goes through `agent-review`. A repo can opt out with
+`CHECK_TEST_WEAKENING=0`. On the 16 merged agent PRs in dantes' history it flagged none.
+
 **What is tested.** When the repo has an `origin`, the branch is merged into its default branch in memory
 (`git merge-tree --write-tree`, nothing is checked out) and `TEST_CMD` runs on the **merged** tree, because that is what
 CI builds and what lands. A branch that passes alone can still fail to merge, or merge into something that doesn't
@@ -421,7 +436,8 @@ and finishes again is reviewed again. A pass reviews at most `REVIEW_MAX` (defau
 
 Limits to keep in mind:
 
-- **Passing tests is a filter, not an approval.** An agent can edit or delete the tests it is judged by. The PR is a
+- **Passing tests is a filter, not an approval.** An agent can edit or delete the tests it is judged by (the weakened-tests flag
+  catches the obvious ways, not all of them). The PR is a
   draft, you read it before merging, and CI runs again on GitHub.
 - The PR title and body are built from the agent's commit messages. `@` and backticks are stripped and the quoted text
   sits in code fences, so a commit message can't ping people or inject markdown.
