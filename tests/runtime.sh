@@ -52,7 +52,14 @@ last_run() { awk 'BEGIN{RS="---\n"} END{printf "%s", $0}' "$T/podman-calls"; }
 timeout_arg() { last_run | awk -F= '/^arg=--timeout$/ { getline; sub("arg=", ""); print; exit }'; }
 events() { cat "$AGENTS_HOME/state/$1.d/events" 2>/dev/null || true; }
 status_word() { awk '{ print $1 }' "$AGENTS_HOME/state/$1.d/status"; }
-new() { echo exit0 > "$T/podman-mode"; "$A" new --sandbox "$@" >/dev/null; }
+# podman runs inside the tmux session, a moment after `agent new` returns: wait until this run is recorded.
+runs() { grep -c '^---$' "$T/podman-calls" || true; }
+new() {
+  local before; before="$(runs)"
+  echo exit0 > "$T/podman-mode"; "$A" new --sandbox "$@" >/dev/null
+  for _ in $(seq 100); do [[ "$(runs)" -gt "$before" ]] && return 0; sleep 0.1; done
+  fail "podman was never run for: $*"
+}
 
 # --- the flag and the parser ------------------------------------------------------------------------------------
 new "$T/repo" rt-a 'task'
