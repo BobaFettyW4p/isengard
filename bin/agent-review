@@ -2,7 +2,8 @@
 # agent-review: looks at finished sandbox agents on a schedule, runs the repo's tests on each agent's
 # branch, and asks agent-inbox to open a DRAFT PR when they pass. Everything else is flagged for you.
 #
-#   agent-review run [-n]     one pass over finished agents (systemd timer); -n lists what it would review
+#   agent-review run [-n]     one pass over finished agents (systemd timer); -n lists what it would review.
+#                             Only agents that finish after the first pass are reviewed (review/since)
 #   agent-review status       the latest verdict for every reviewed agent
 #
 # Per finished agent, in order:
@@ -376,6 +377,12 @@ weakening_reasons() {  # weakening_reasons <head>
 
 # ---- one agent --------------------------------------------------------------------------------------------
 
+# A PR for <task> is already requested or opened (by anyone). Checked before the tests and again before asking.
+pr_in_flight() {
+  [[ -e "$INBOX/requests/$1.prreq" ]] && return 0
+  grep -qx 'status=opened' "$INBOX/results/$1.pr.result" 2>/dev/null
+}
+
 # Returns 1 if the agent was skipped (not ours, already reviewed), 0 if it was reviewed and a verdict recorded.
 review_one() {
   local task="$1" stamp="$2" image prior_stamp prior_status prior_time head n bad p tf bf out rc outcome base
@@ -389,8 +396,7 @@ review_one() {
     (( $(date +%s) - prior_time >= $(retry_delay "$task") )) || return 1
   fi
   # A PR is already requested or open for this task: nothing to review.
-  [[ ! -e "$INBOX/requests/$task.prreq" ]] || return 1
-  if grep -qx 'status=opened' "$INBOX/results/$task.pr.result" 2>/dev/null; then return 1; fi
+  pr_in_flight "$task" && return 1
 
   if outcome_required "$task"; then
     outcome="$(read_outcome "$task")"
@@ -455,6 +461,10 @@ review_one() {
     record "$task" tests-failed "$stamp" "$head" "tests exited $TEST_RC; log: $LOGS/$task.test.log"; return 0
   fi
 
+  # The tests ran for a while. If someone else requested or opened the PR meanwhile, agent-inbox would refuse
+  # ours; one owner per output, so step aside quietly instead of recording an error.
+  pr_in_flight "$task" && return 1
+
   tf="$(mktemp "$REVIEW/.title.XXXXXX")"; bf="$(mktemp "$REVIEW/.body.XXXXXX")"
   write_pr_text "$tf" "$bf" "$task" "$head" "$image" "$CFG_CMD"
   if out="$("$INBOX_BIN" pr "$task" "$tf" "$bf" 2>&1)"; then
@@ -467,13 +477,19 @@ review_one() {
 }
 
 cmd_run() {
-  local dry=0 task stamp reviewed=0
+  local dry=0 task stamp reviewed=0 since
   [[ "${1:-}" == -n ]] && dry=1
   [[ -d "$STATE" ]] || die "no agents directory at $STATE"
   mkdir -p "$RESULTS" "$LOGS"
   exec 9> "$REVIEW/.lock"
   flock -n 9 || exit 0
+  # Baseline: agents that finished before the first pass are old work (often merged already), so only
+  # agents that finish after review/since are reviewed. Edit or delete that file to change the cutoff.
+  if [[ ! -f "$REVIEW/since" ]] && (( ! dry )); then date +%s > "$REVIEW/since"; fi
+  since="$(cat "$REVIEW/since" 2>/dev/null || date +%s)"
+  [[ "$since" =~ ^[0-9]+$ ]] || since="$(date +%s)"
   while read -r task stamp; do
+    (( stamp >= since )) || continue
     if (( dry )); then
       read_state "$task" && read_review_conf "$ST_NAME" || continue
       [[ "$(result_field "$task" stamp)" == "$stamp" ]] && continue
