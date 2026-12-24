@@ -132,6 +132,40 @@ expect realfail tests-failed
 rm -f "$T/podman-rc" "$T/podman-out"
 pass "an environment failure (no network for vcpkg, podman error) is an error to retry, a real failure is tests-failed"
 
+# --- an error is retried with a growing delay and pings once, not every time -----------------------------
+: > "$T/statuses"; rm -f "$T/podman-out"; echo 125 > "$T/podman-rc"
+mkagent backoff gone 'Backoff' src/bo.py
+errlog() { grep -c ' backoff error' "$A/review/log" || true; }
+attempts() { sed -n 's/^attempts=//p' "$A/review/results/backoff.result"; }
+age() { touch -d "@$(( $(date +%s) - $1 ))" "$A/review/results/backoff.result"; }
+# step <age-secs> <retried: yes|no>: age the verdict, run a pass, check whether the tests ran again
+step() {
+  local before; before="$(pcalls)"
+  age "$1"; "$BIN" run
+  if [[ "$2" == yes ]]; then [[ "$(pcalls)" == $((before + 1)) ]] || fail "not retried after $1 s (attempts=$(attempts))"
+  else [[ "$(pcalls)" == "$before" ]] || fail "retried too early, after only $1 s (attempts=$(attempts))"; fi
+}
+"$BIN" run; expect backoff error
+[[ "$(attempts)" == 1 && "$(errlog)" == 1 ]] || fail "first error: attempts=$(attempts), log lines=$(errlog)"
+step 0 no                                             # just recorded: not retried
+step 1700 no; step 1900 yes                           # first delay: 30 min
+[[ "$(attempts)" == 2 && "$(errlog)" == 1 ]] || fail "second error should be counted but not logged: attempts=$(attempts), log lines=$(errlog)"
+step 3500 no; step 3700 yes                           # second delay: 1 h
+step 7000 no; step 7300 yes                           # third: 2 h
+[[ "$(attempts)" == 4 && "$(errlog)" == 1 ]] || fail "attempts=$(attempts), log lines=$(errlog)"
+step 14000 no; step 14500 yes                         # fourth: 4 h; the fifth attempt is the one reminder
+[[ "$(attempts)" == 5 && "$(errlog)" == 2 ]] || fail "reminder: attempts=$(attempts), log lines=$(errlog)"
+grep -q 'backoff error: (attempt 5)' "$A/review/log" || fail "the reminder does not say which attempt it is"
+step 21000 no; step 21700 yes                         # fifth would be 8 h; capped at 6 h
+[[ "$(attempts)" == 6 && "$(errlog)" == 2 ]] || fail "after the cap: attempts=$(attempts), log lines=$(errlog)"
+echo 1 > "$T/podman-rc"; echo 'Could not resolve host: example.org' > "$T/podman-out"
+step 99999 yes                                        # a different reason is news again
+[[ "$(errlog)" == 3 && "$(attempts)" == 7 ]] || fail "a new reason should be logged: attempts=$(attempts), log lines=$(errlog)"
+rm -f "$T/podman-rc" "$T/podman-out"
+step 99999 yes; expect backoff pr-requested           # fixed: reviewed, and the count starts over
+[[ "$(attempts)" == 0 ]] || fail "attempts not reset after a good verdict: $(attempts)"
+pass "an error is retried after 30 min, then 1 h, 2 h, 4 h, capped at 6 h; it pings once, again for a new reason, and once as a reminder"
+
 # --- the agent's own account of how it went: only 'complete' is tested --------------------------------
 # outcome <task> <word|-> [prompt-has-marker]: write the claimed prompt (host side) and the agent's outcome file
 outcome() {

@@ -22,7 +22,7 @@ Built: `agent new --sandbox` (see [agent-harness.md](agent-harness.md#sandbox-mo
       confirming no trust or onboarding dialog appears.
 - [ ] Decide whether `--sandbox` should become the default for unattended work.
 - [ ] Restricted network allowlist (Claude API, GitHub read, package registries) via a filtering proxy.
-- [ ] Pin the image's Claude Code version instead of `latest`.
+- [x] Pin the image's Claude Code and uv versions instead of `latest` (the node base image and pstack are still unpinned).
 
 ## Later
 

@@ -172,7 +172,9 @@ identity it refuses to start rather than launching an agent that can't commit.
   replace it with `claude setup-token` and `agent token set`.
 - The helper containers for git run with SELinux labeling off so they can read a clone a running agent holds under
   a private label. They have no network and run only git.
-- The image pins nothing but `latest`; rebuild with `agent image build` to update Claude Code.
+- The image pins Claude Code (`CLAUDE_CODE_VERSION`) and `uv` in `sandbox/Containerfile`, so a rebuild gives the same tools; to update
+  Claude Code, change that default, rebuild and run one agent. The node base image is a floating tag and the pstack plugin is
+  not pinned. `podman image inspect isengard-agent --format '{{index .Config.Labels "org.isengard.claude-code-version"}}'` shows the pinned version.
 - The sandbox starts with onboarding and folder trust pre-accepted in the image. That was checked up to the login
   step; confirm the first real run with a token reaches the prompt without a dialog.
 
@@ -388,7 +390,7 @@ Verdicts (`review/results/<task>.result`, one line each in `review/log`, test ou
 | `incomplete` | The agent wrote `partial` or `blocked` to `/agent-state/outcome`; its code is not run, no PR | yes |
 | `needs-rebase` | The branch conflicts with the repo's default branch (`origin/HEAD`, fetched just before); not run, no PR | yes |
 | `no-outcome` | The agent was asked for an outcome and wrote none (or a stale or unreadable one); not run, no PR | yes |
-| `error` | The tests could not run (podman missing, no network for vcpkg because the image is stale, image missing) or `agent-inbox pr` refused; retried after 30 minutes | yes |
+| `error` | The tests could not run (podman missing, no network for vcpkg because the image is stale, image missing) or `agent-inbox pr` refused; retried with a growing delay (below) | yes, once per cause |
 
 **Outcome report.** `agent-next` tells every agent to run `echo complete|partial|blocked > /agent-state/outcome` before its
 final message. The stop hook only says the agent stopped talking, not that it succeeded, so without this a
@@ -401,7 +403,11 @@ reading its last message with `agent peek <task>`: `echo complete > ~/agents/sta
 **Infra errors.** A test run that fails because the container cannot start the command, or the log shows a name-resolution,
 `vcpkg install failed`, missing-image or out-of-space error, is recorded as `error`, not `tests-failed`. The container
 has no network and the vcpkg cache is baked into the image, so a `vcpkg.json` change needs the image rebuilt first. An
-`error` is retried every 30 minutes and pings each time until it is fixed.
+`error` is retried after 30 minutes, then 1 h, 2 h, 4 h and every 6 h from then on (the delay doubles, capped at 6 h),
+and the result file's `attempts=` counts the tries on the current finish. It pings **once**. The same failure repeating
+stays out of `review/log`, so there is no ping, apart from one reminder at the fifth attempt (marked `(attempt 5)`). A
+different reason pings again. A good verdict, or the agent finishing again, resets the count. (One stale vcpkg cache once
+produced 65 identical errors and pings for a single task.)
 
 **What is tested.** When the repo has an `origin`, the branch is merged into its default branch in memory
 (`git merge-tree --write-tree`, nothing is checked out) and `TEST_CMD` runs on the **merged** tree, because that is what
