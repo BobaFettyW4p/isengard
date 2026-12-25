@@ -395,6 +395,9 @@ Opt a repo in with `~/agents/repos/<repo>.review` (host-owned, parsed never sour
 TEST_CMD=ctest --test-dir build        # bash -c, cwd = the branch root, one line
 TEST_TIMEOUT=1800                      # seconds, at most 7200
 CHECK_TEST_WEAKENING=1                 # optional: 0 turns off the weakened-tests flag (below); default 1
+VERIFY_CMD=scripts/verify.sh full      # optional second stage, run after the tests pass (below)
+VERIFY_TIMEOUT=3600                    # seconds, at most 7200
+VERIFY_GUARD=scripts/verify.sh         # paths whose change goes to manual review (a trailing / means a directory)
 ```
 
 `TEST_CMD` comes from this file and never from the branch, because the branch is what is being judged. It runs in
@@ -409,6 +412,7 @@ Verdicts (`review/results/<task>.result`, one line each in `review/log`, test ou
 |---|---|---|
 | `pr-requested` | Tests passed; a draft PR was requested from `agent-inbox` (it reports the PR itself) | no |
 | `tests-failed` | Non-zero exit or timeout; no PR | yes |
+| `verify-failed` | `VERIFY_CMD` exited non-zero (other than 77) or timed out; no PR | yes |
 | `manual-review` | The diff touches CI or review config, or looks like it weakens the tests (below); nothing is run | yes |
 | `no-commits` | The agent finished without committing anything | no |
 | `incomplete` | The agent wrote `partial` or `blocked` to `/agent-state/outcome`; its code is not run, no PR | yes |
@@ -446,6 +450,23 @@ test moved to another file, a rename, a deleted fixture or a new test file is no
 assertion is flagged too, and you read the diff and run `agent pr <task> --draft` if it is fine. It does not stop a human
 or an `agent-inbox pr` request from a launcher session, which never goes through `agent-review`. A repo can opt out with
 `CHECK_TEST_WEAKENING=0`. On the 16 merged agent PRs in dantes' history it flagged none.
+
+**The verify stage.** `TEST_CMD` answers "do the unit tests pass"; `VERIFY_CMD` is for the repo's own wider check (for
+dantes, `scripts/verify.sh full`: the asan, tsan and clang-tidy builds, plus the end-to-end Slurm checks). It runs after
+`TEST_CMD` passes, on the same merged tree, in a **second, fresh** container with the same limits (no network, no
+credentials, the branch unpacked inside). Nothing the agent wrote runs on the host, so checks that need Docker or a
+cluster cannot run here. The convention is that the command exits `77` when it could not run something because the
+container lacks it. Exit `0` passes. Exit `77` is not a failure: the PR is still requested, but its body says
+`NOT FULLY VERIFIED` and quotes the command's first `SKIP` lines, so you can see what a human still has to check. Any other
+non-zero exit, or a timeout, is `verify-failed` (no PR; the first `FAIL` line is in the verdict, the whole log is
+`review/logs/<task>.verify.log`). A failure that is the environment's fault (the infra errors below) is an `error` and is
+retried. The log text comes from code the agent controls, so only plain printable `FAIL` and `SKIP` lines reach the verdict,
+the notification and the PR body, with `@` and backticks removed and the PR lines in a code fence.
+
+`VERIFY_GUARD` closes the obvious loophole: an agent that edits the check that judges it. A diff touching a guarded path
+(an exact file, or anything under a directory entry ending in `/`) is `manual-review` and nothing is run, the same as for CI
+config. Guard the entrypoint, for dantes `VERIFY_GUARD=scripts/verify.sh scripts/verify-selftest.sh`. It requires `VERIFY_CMD`.
+Cost: the second container builds again, so a repo whose `TEST_CMD` is already a full build roughly doubles its review time.
 
 **What is tested.** When the repo has an `origin`, the branch is merged into its default branch in memory
 (`git merge-tree --write-tree`, nothing is checked out) and `TEST_CMD` runs on the **merged** tree, because that is what
