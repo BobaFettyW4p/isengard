@@ -315,20 +315,40 @@ infra_failure() {  # infra_failure <log> <rc>
 # Unpacks the branch inside a throwaway container and runs the test command there. Sets TEST_RC
 # (124 = timed out). Output (the last MAX_LOG bytes) goes to $1.
 run_tests() {  # run_tests <log> <task> <image> <cmd> <timeout> [tree-ish; default: the agent's branch]
-  local log="$1" task="$2" image="$3" cmd="$4" secs="$5" src="${6:-refs/heads/$ST_BRANCH}" work cname="review-$2" rcs
-  work="$(mktemp -d "$REVIEW/work.XXXXXX")"
+  local log="$1" task="$2" image="$3" cmd="$4" secs="$5" src="${6:-refs/heads/$ST_BRANCH}" work cname="review-$2" rcf rc0 rc1
+  work="$(mktemp -d "$REVIEW/work.XXXXXX")"; rcf="$work.rc"
   podman rm -f "$cname" >/dev/null 2>&1 || true
-  set +e
-  git -C "$ST_REPO" archive --format=tar "$src" \
-    | timeout --kill-after=30 "$secs" podman run -i --rm --name "$cname" --network=none \
-        --security-opt=label=disable "${SB_FLAGS[@]}" -e "TEST_CMD=$cmd" -v "$work:/work" -w /work "$image" \
-        bash -c 'tar -xf - -C /work && exec bash -c "$TEST_CMD"' 2>&1 \
-    | tail -c "$MAX_LOG" > "$log"
-  rcs=("${PIPESTATUS[@]}")
-  set -e
+  # The pipeline runs in the background so that a signal reaches on_signal at once (bash holds traps until a foreground
+  # command ends), and without the lock's descriptor (9): a process that keeps it open keeps the lock after this
+  # script is gone, and every later `agent-review run` would then exit silently.
+  REVIEW_CNAME="$cname"
+  (
+    set +e
+    git -C "$ST_REPO" archive --format=tar "$src" \
+      | timeout --kill-after=30 "$secs" podman run -i --rm --name "$cname" --network=none \
+          --security-opt=label=disable "${SB_FLAGS[@]}" -e "TEST_CMD=$cmd" -v "$work:/work" -w /work "$image" \
+          bash -c 'tar -xf - -C /work && exec bash -c "$TEST_CMD"' 2>&1 \
+      | tail -c "$MAX_LOG" > "$log"
+    echo "${PIPESTATUS[0]} ${PIPESTATUS[1]}" > "$rcf"
+  ) 9>&- &
+  REVIEW_JOB=$!
+  wait "$REVIEW_JOB" || true
+  REVIEW_CNAME="" REVIEW_JOB=""
   podman rm -f "$cname" >/dev/null 2>&1 || true
-  rm -rf -- "$work"
-  if (( rcs[0] != 0 && rcs[1] == 0 )); then TEST_RC=125; echo "(git archive failed)" >> "$log"; else TEST_RC="${rcs[1]}"; fi
+  rc0=0 rc1=125   # if the job left no status, treat it as the command not starting
+  read -r rc0 rc1 < "$rcf" 2>/dev/null || true
+  rm -rf -- "$work" "$rcf"
+  if (( rc0 != 0 && rc1 == 0 )); then TEST_RC=125; echo "(git archive failed)" >> "$log"; else TEST_RC="$rc1"; fi
+}
+
+# On SIGTERM, SIGINT or SIGHUP (someone killed the pass): stop the review container, which ends the pipeline around it,
+# and clear the scratch directories. No verdict is recorded, so the agent is simply reviewed again on the next pass.
+on_signal() {
+  trap '' TERM INT HUP
+  [[ -z "${REVIEW_JOB:-}" ]] || kill "$REVIEW_JOB" 2>/dev/null || true
+  [[ -z "${REVIEW_CNAME:-}" ]] || podman rm -f "$REVIEW_CNAME" >/dev/null 2>&1 || true
+  rm -rf -- "$REVIEW"/work.* 2>/dev/null || true
+  exit 143
 }
 
 # Builds the PR title and body files for a branch that passed. The commit messages are written by an
@@ -553,6 +573,8 @@ cmd_run() {
   mkdir -p "$RESULTS" "$LOGS"
   exec 9> "$REVIEW/.lock"
   flock -n 9 || exit 0
+  REVIEW_CNAME="" REVIEW_JOB=""
+  trap on_signal TERM INT HUP
   # Baseline: agents that finished before the first pass are old work (often merged already), so only
   # agents that finish after review/since are reviewed. Edit or delete that file to change the cutoff.
   if [[ ! -f "$REVIEW/since" ]] && (( ! dry )); then date +%s > "$REVIEW/since"; fi

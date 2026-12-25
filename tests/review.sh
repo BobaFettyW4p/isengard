@@ -31,7 +31,7 @@ chmod +x "$AGENT_BIN"
 # Fake `podman`: records arguments and the file list of the tar fed on stdin; exits with $T/podman-rc.
 cat > "$T/bin/podman" <<EOF
 #!/usr/bin/env bash
-[[ "\$1" == rm ]] && exit 0
+if [[ "\$1" == rm ]]; then echo "\$*" >> "$T/podman-rm"; exit 0; fi
 { for a in "\$@"; do echo "arg=\$a"; done; echo ---; } >> "$T/podman-calls"
 tar -t >> "$T/podman-tar" 2>/dev/null
 n="\$(grep -c '^---\$' "$T/podman-calls")"   # which run this is, counting from 1
@@ -462,6 +462,28 @@ for bad in 'VERIFY_GUARD=scripts/verify.sh' $'VERIFY_CMD=x\nVERIFY_GUARD=../etc/
 done
 printf 'TEST_CMD=make test\n' > "$A/repos/rrepo.review"
 pass "a guard without a command, a bad guard path or a bad timeout is a config error"
+
+# --- a pass that is killed mid-review frees the lock and the container ---------------------------------------
+# The test run is a pipeline around `podman run`. If its children kept the lock's file descriptor, a killed pass left the
+# lock held and every later pass exited silently; and the review container kept running with nobody to read its result.
+rm -rf "$A/review" "$A/inbox/requests"/* "$A/inbox/results"/*; mkdir -p "$A/review"; echo 0 > "$A/review/since"; : > "$T/statuses"; rm -f "$A/state"/*.env
+: > "$T/podman-calls"; : > "$T/podman-rm"
+printf 'TEST_CMD=make test\n' > "$A/repos/rrepo.review"
+mkagent killme gone 'Work in flight' src/k.py
+touch "$T/podman-sleep"
+"$BIN" run & rpid=$!
+for _ in $(seq 100); do [[ "$(pcalls)" -ge 1 ]] && break; sleep 0.1; done
+[[ "$(pcalls)" -ge 1 ]] || fail "the review container never started"
+rm_before="$(wc -l < "$T/podman-rm")"
+kill -TERM "$rpid"; rc=0; wait "$rpid" || rc=$?
+[[ "$rc" == 143 ]] || fail "a killed pass should exit 143, got $rc"
+flock -n "$A/review/.lock" true || fail "the lock is still held after the pass was killed"
+[[ "$(wc -l < "$T/podman-rm")" -gt "$rm_before" && "$(tail -n 1 "$T/podman-rm")" == *"review-killme"* ]] || fail "the review container was not removed: $(cat "$T/podman-rm")"
+compgen -G "$A/review/work.*" >/dev/null && fail "scratch directories left behind"
+[[ -z "$(res killme)" ]] || fail "a killed pass must not record a verdict: $(res killme)"
+rm -f "$T/podman-sleep"; : > "$T/podman-calls"
+"$BIN" run; expect killme pr-requested
+pass "killing a pass frees the lock, removes the review container and its scratch space, and records nothing; the next pass reviews it"
 
 # --- per-pass limit and dry run ------------------------------------------------------------------------
 rm -rf "$A/review" "$A/inbox/requests"/* "$A/inbox/results"/*; mkdir -p "$A/review"; echo 0 > "$A/review/since"; : > "$T/statuses"; rm -f "$A/state"/*.env
