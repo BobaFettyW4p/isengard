@@ -303,11 +303,18 @@ try_merge() {  # try_merge <base-ref> <head>
 
 # ---- tests --------------------------------------------------------------------------------------------
 
-# Sets INFRA_WHY and returns 0 if a failed test run says nothing about the branch: podman or the shell
-# could not start the command (125 to 127), or the log shows an environment error (INFRA_RE).
+# Sets INFRA_WHY (and INFRA_HINT, what to do about it) and returns 0 if a failed test run says nothing about the
+# branch: podman or the shell could not start the command (125 to 127), the container was stopped from outside
+# (143 = SIGTERM, which is what `podman rm` or `podman stop` on a running container, or a host shutdown, ends in:
+# the branch's own tests do not signal their parent), or the log shows an environment error (INFRA_RE).
 infra_failure() {  # infra_failure <log> <rc>
-  INFRA_WHY=""
+  INFRA_WHY="" INFRA_HINT="Fix the image or host (a vcpkg.json change needs the image rebuilt)"
   if (( $2 >= 125 && $2 <= 127 )); then INFRA_WHY="the test command could not start (exit $2)"; return 0; fi
+  if (( $2 == 143 )); then
+    INFRA_WHY="the review container was stopped from outside (exit 143, SIGTERM)"
+    INFRA_HINT="Nothing to fix: something ran podman rm or stop on it, or the host shut down"
+    return 0
+  fi
   INFRA_WHY="$(grep -m1 -o -i -E "$INFRA_RE" "$1" 2>/dev/null || true)"
   [[ -n "$INFRA_WHY" ]]
 }
@@ -525,7 +532,7 @@ review_one() {
     record "$task" tests-failed "$stamp" "$head" "tests timed out after ${CFG_TIMEOUT}s; log: $LOGS/$task.test.log"; return 0
   elif (( TEST_RC != 0 )); then
     if infra_failure "$LOGS/$task.test.log" "$TEST_RC"; then
-      record "$task" error "$stamp" "$head" "tests could not run, which says nothing about the branch: $INFRA_WHY. Fix the image or host (a vcpkg.json change needs the image rebuilt); retried after 30 minutes, then 1 h, 2 h, up to 6 h. log: $LOGS/$task.test.log"; return 0
+      record "$task" error "$stamp" "$head" "tests could not run, which says nothing about the branch: $INFRA_WHY. $INFRA_HINT; retried after 30 minutes, then 1 h, 2 h, up to 6 h. log: $LOGS/$task.test.log"; return 0
     fi
     record "$task" tests-failed "$stamp" "$head" "tests exited $TEST_RC; log: $LOGS/$task.test.log"; return 0
   fi
@@ -544,7 +551,7 @@ review_one() {
     elif (( TEST_RC == 124 || TEST_RC == 137 )); then
       record "$task" verify-failed "$stamp" "$head" "verify timed out after ${CFG_VTIMEOUT}s; log: $LOGS/$task.verify.log"; return 0
     elif infra_failure "$LOGS/$task.verify.log" "$TEST_RC"; then
-      record "$task" error "$stamp" "$head" "verify could not run, which says nothing about the branch: $INFRA_WHY. Retried with a growing delay. log: $LOGS/$task.verify.log"; return 0
+      record "$task" error "$stamp" "$head" "verify could not run, which says nothing about the branch: $INFRA_WHY. $INFRA_HINT; retried with a growing delay. log: $LOGS/$task.verify.log"; return 0
     else
       out="$(verify_lines "$LOGS/$task.verify.log" 'FAIL' 1 | tr -d '\n')"
       record "$task" verify-failed "$stamp" "$head" "verify exited $TEST_RC${out:+ ($out)}; log: $LOGS/$task.verify.log"; return 0
