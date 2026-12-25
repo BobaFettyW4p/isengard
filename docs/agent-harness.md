@@ -468,6 +468,12 @@ the notification and the PR body, with `@` and backticks removed and the PR line
 config. Guard the entrypoint, for dantes `VERIFY_GUARD=scripts/verify.sh scripts/verify-selftest.sh`. It requires `VERIFY_CMD`.
 Cost: the second container builds again, so a repo whose `TEST_CMD` is already a full build roughly doubles its review time.
 
+**Killing a pass.** `agent-review run` holds a lock (`review/.lock`) so passes don't overlap; a second one exits silently. The
+test container runs without that lock's file descriptor, so killing the pass releases it. On `SIGTERM`, `SIGINT` or `SIGHUP`
+the pass also removes the review container (`review-<task>`) and its scratch directories, exits 143 and records no verdict,
+so the agent is reviewed again on the next pass. `SIGKILL` cannot be caught: it leaves the container running until its
+timeout, but not the lock, and the next pass removes the old `review-<task>` container before starting its own.
+
 **What is tested.** When the repo has an `origin`, the branch is merged into its default branch in memory
 (`git merge-tree --write-tree`, nothing is checked out) and `TEST_CMD` runs on the **merged** tree, because that is what
 CI builds and what lands. A branch that passes alone can still fail to merge, or merge into something that doesn't
