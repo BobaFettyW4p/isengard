@@ -133,6 +133,11 @@ done
 [[ ! -e "$A/inbox/requests/infra.prreq" ]] || fail "a PR was requested for an infra failure"
 echo 125 > "$T/podman-rc"; rm -f "$T/podman-out"; mkagent infra2 gone 'Podman broke' src/i2.py; "$BIN" run
 expect infra2 error; [[ "$(res infra2)" == *"could not start (exit 125)"* ]] || fail "podman 125: $(res infra2)"
+# exit 143: the container was stopped from outside (podman rm, a shutdown), in either stage: an error to retry
+echo 143 > "$T/podman-rc"; mkagent sigterm1 gone 'Container removed under it' src/s1.py; "$BIN" run
+expect sigterm1 error; [[ "$(res sigterm1)" == *"stopped from outside"* && "$(res sigterm1)" == *"Nothing to fix"* ]] || fail "143 in the tests: $(res sigterm1)"
+[[ ! -e "$A/inbox/requests/sigterm1.prreq" ]] || fail "a PR was requested after the container was stopped"
+rm -f "$T/podman-rc"
 echo 1 > "$T/podman-rc"; mkagent realfail gone 'Real failure' src/rf.py; "$BIN" run
 expect realfail tests-failed
 rm -f "$T/podman-rc" "$T/podman-out"
@@ -427,6 +432,15 @@ mkagent v-infra gone 'Env trouble' src/v5.py
 vrun v-infra; expect v-infra error; [[ "$(res v-infra)" == *"verify could not run"* ]] || fail "infra: $(res v-infra)"
 rm -f "$T"/podman-rc.*
 pass "a verify timeout is verify-failed; an environment failure is an error to retry, not a verdict on the branch"
+
+# exit 143 in the verify stage is an error to retry too, not a verdict on the branch
+echo 143 > "$T/podman-rc.2"
+mkagent v-term gone 'Container removed during verify' src/v9.py
+vrun v-term; expect v-term error
+[[ "$(res v-term)" == *"verify could not run"* && "$(res v-term)" == *"stopped from outside"* ]] || fail "143 in verify: $(res v-term)"
+[[ ! -e "$A/inbox/requests/v-term.prreq" ]] || fail "a PR was requested after verify was stopped"
+rm -f "$T"/podman-rc.*
+pass "a container stopped from outside (exit 143) is an error to retry, in the tests and in verify, not a failed verdict"
 
 # the tests failing means verify never runs
 echo 1 > "$T/podman-rc.1"

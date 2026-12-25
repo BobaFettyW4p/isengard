@@ -428,7 +428,8 @@ this existed, are not asked and are reviewed as before. The agent writes the fil
 and the draft PR and CI still stand behind it. To send an `incomplete` or `no-outcome` agent through anyway, after
 reading its last message with `agent peek <task>`: `echo complete > ~/agents/state/<task>.d/outcome; rm ~/agents/review/results/<task>.result`.
 
-**Infra errors.** A test run that fails because the container cannot start the command, or the log shows a name-resolution,
+**Infra errors.** A test run that fails because the container cannot start the command, or was stopped from outside (exit
+143, SIGTERM: `podman rm` or `podman stop` on the running review container, or a host shutdown), or the log shows a name-resolution,
 `vcpkg install failed`, missing-image or out-of-space error, is recorded as `error`, not `tests-failed`. The container
 has no network and the vcpkg cache is baked into the image, so a `vcpkg.json` change needs the image rebuilt first. An
 `error` is retried after 30 minutes, then 1 h, 2 h, 4 h and every 6 h from then on (the delay doubles, capped at 6 h),
