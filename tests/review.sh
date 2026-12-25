@@ -34,9 +34,12 @@ cat > "$T/bin/podman" <<EOF
 [[ "\$1" == rm ]] && exit 0
 { for a in "\$@"; do echo "arg=\$a"; done; echo ---; } >> "$T/podman-calls"
 tar -t >> "$T/podman-tar" 2>/dev/null
+n="\$(grep -c '^---\$' "$T/podman-calls")"   # which run this is, counting from 1
 echo "fake test output"
 [[ -e "$T/podman-out" ]] && cat "$T/podman-out"
-[[ -e "$T/podman-sleep" ]] && exec sleep 5
+[[ -e "$T/podman-out.\$n" ]] && cat "$T/podman-out.\$n"
+[[ -e "$T/podman-sleep" || -e "$T/podman-sleep.\$n" ]] && exec sleep 5
+[[ -e "$T/podman-rc.\$n" ]] && exit "\$(cat "$T/podman-rc.\$n")"
 # Race simulation: someone else opens the PR while the tests run.
 [[ -e "$T/podman-open-pr" ]] && printf 'status=opened\nurl=https://github.com/o/r/pull/9\n' > "$A/inbox/results/\$(cat "$T/podman-open-pr").pr.result"
 exit "\$(cat "$T/podman-rc" 2>/dev/null || echo 0)"
@@ -378,6 +381,87 @@ commits="$(awk '/^Commits:/ { f = 1 } f { print } f && /^```$/ { if (++c == 2) e
 [[ "$commits" == *"Ping"* && "$commits" != *@* && "$commits" != *'`rm'* ]] || fail "commit text kept @ or backticks: $commits"
 [[ ! -e "$T/pwned" ]] || fail "command substitution in a commit message ran"
 pass "@ and backticks are stripped from agent-written PR text, and nothing in it is executed"
+
+# --- the verify stage: VERIFY_CMD runs after the tests, in a fresh container ---------------------------------
+rm -rf "$A/review" "$A/inbox/requests"/* "$A/inbox/results"/*; mkdir -p "$A/review"; echo 0 > "$A/review/since"; : > "$T/statuses"; rm -f "$A/state"/*.env
+vconf() { printf 'TEST_CMD=make test\nVERIFY_CMD=scripts/verify.sh full\nVERIFY_TIMEOUT=60\n%s' "${1:-}" > "$A/repos/rrepo.review"; }
+# vrun <task>: run one pass and report how many containers it started
+vrun() { : > "$T/podman-calls"; "$BIN" run; }
+rm -f "$T"/podman-rc* "$T"/podman-out* "$T"/podman-sleep*
+vconf
+mkagent v-ok gone 'Verified work' src/v1.py
+vrun v-ok; expect v-ok pr-requested
+[[ "$(pcalls)" == 2 ]] || fail "expected the tests and then verify: 2 runs, got $(pcalls)"
+[[ "$(grep -c '^arg=TEST_CMD=' "$T/podman-calls")" == 2 ]] || fail "both runs should pass their command as TEST_CMD"
+grep -qx 'arg=TEST_CMD=scripts/verify.sh full' "$T/podman-calls" || fail "VERIFY_CMD was not run"
+[[ "$(grep -c '^arg=--network=none$' "$T/podman-calls")" == 2 ]] || fail "verify must run without network too"
+[[ -f "$A/review/logs/v-ok.verify.log" ]] || fail "verify log not kept"
+body="$(cat "$A/inbox/requests/v-ok.pr.body")"
+[[ "$body" == *'Verify `scripts/verify.sh full`: passed'* ]] || fail "PR body does not report verify: $body"
+pass "VERIFY_CMD runs after TEST_CMD in its own network-less container, and a pass is reported in the PR"
+
+echo 1 > "$T/podman-rc.2"; echo 'FAIL asan-build: 3 tests failed @user `x`' > "$T/podman-out.2"
+mkagent v-bad gone 'Breaks verify' src/v2.py
+vrun v-bad; expect v-bad verify-failed
+[[ "$(res v-bad)" == *"verify exited 1"* && "$(res v-bad)" == *"FAIL asan-build"* ]] || fail "reason missing: $(res v-bad)"
+[[ "$(res v-bad)" != *"@"* && "$(res v-bad)" != *'`'* ]] || fail "agent text not sanitized: $(res v-bad)"
+[[ ! -e "$A/inbox/requests/v-bad.prreq" ]] || fail "a PR was requested after verify failed"
+pass "a failing verify is verify-failed: no PR, the failing check is named, agent text is sanitized"
+
+echo 77 > "$T/podman-rc.2"; printf 'PASS fast\nSKIP slurm-smoke (docker unavailable)\nSKIP e2e-sweep (@bob `rm`)\n' > "$T/podman-out.2"
+mkagent v-77 gone 'Partly verified' src/v3.py
+vrun v-77; expect v-77 pr-requested
+body="$(cat "$A/inbox/requests/v-77.pr.body")"
+[[ "$body" == *"NOT FULLY VERIFIED"* && "$body" == *"SKIP slurm-smoke (docker unavailable)"* ]] || fail "exit 77 not reported in the PR: $body"
+[[ "$body" != *"@bob"* && "$body" != *'`rm`'* ]] || fail "SKIP text not sanitized: $body"
+[[ "$body" != *"PASS fast"* ]] || fail "only SKIP lines belong in the PR"
+pass "exit 77 (could not verify) still gets a PR, and the body says what was skipped"
+
+rm -f "$T"/podman-rc.* "$T"/podman-out.*
+touch "$T/podman-sleep.2"; printf 'TEST_CMD=make test\nVERIFY_CMD=sleep 99\nVERIFY_TIMEOUT=1\n' > "$A/repos/rrepo.review"
+mkagent v-slow gone 'Hangs' src/v4.py
+vrun v-slow; expect v-slow verify-failed; [[ "$(res v-slow)" == *"timed out after 1s"* ]] || fail "timeout: $(res v-slow)"
+rm -f "$T/podman-sleep.2"; vconf
+echo 125 > "$T/podman-rc.2"
+mkagent v-infra gone 'Env trouble' src/v5.py
+vrun v-infra; expect v-infra error; [[ "$(res v-infra)" == *"verify could not run"* ]] || fail "infra: $(res v-infra)"
+rm -f "$T"/podman-rc.*
+pass "a verify timeout is verify-failed; an environment failure is an error to retry, not a verdict on the branch"
+
+# the tests failing means verify never runs
+echo 1 > "$T/podman-rc.1"
+mkagent v-t gone 'Tests fail first' src/v6.py
+vrun v-t; expect v-t tests-failed; [[ "$(pcalls)" == 1 ]] || fail "verify ran after the tests failed"
+rm -f "$T"/podman-rc.*
+pass "verify does not run when the tests failed"
+
+# the guard: the diff may not touch the check that judges it
+vconf $'VERIFY_GUARD=scripts/verify.sh tools/checks/\n'
+mkagent g-file gone 'Edit verify' scripts/verify.sh
+vrun g-file; expect g-file manual-review
+[[ "$(res g-file)" == *"verification"* && "$(res g-file)" == *"scripts/verify.sh"* && "$(pcalls)" == 0 ]] || fail "guard on a file: $(res g-file) / $(pcalls) runs"
+mkagent g-dir gone 'Edit a check' tools/checks/new.sh
+vrun g-dir; expect g-dir manual-review; [[ "$(pcalls)" == 0 ]] || fail "guard on a directory ran something"
+mkagent g-no gone 'Unrelated, similar names' scripts/verify.sh.bak tools/checks-other/x.sh src/v7.py
+vrun g-no; expect g-no pr-requested
+pass "VERIFY_GUARD sends a diff that touches the verify entrypoint to manual review, without running it"
+
+# no VERIFY_CMD: exactly as before
+printf 'TEST_CMD=make test\n' > "$A/repos/rrepo.review"
+mkagent v-none gone 'No verify configured' src/v8.py
+vrun v-none; expect v-none pr-requested; [[ "$(pcalls)" == 1 && ! -e "$A/review/logs/v-none.verify.log" ]] || fail "verify ran without VERIFY_CMD"
+[[ "$(cat "$A/inbox/requests/v-none.pr.body")" != *"Verify"* ]] || fail "PR body mentions verify without VERIFY_CMD"
+pass "without VERIFY_CMD nothing changes"
+
+# config errors leave the repo un-reviewed, with a reason on stderr
+cfgn=0
+for bad in 'VERIFY_GUARD=scripts/verify.sh' $'VERIFY_CMD=x\nVERIFY_GUARD=../etc/passwd' $'VERIFY_CMD=x\nVERIFY_GUARD=/abs' $'VERIFY_CMD=x\nVERIFY_TIMEOUT=99999' $'VERIFY_CMD=x\nVERIFY_GUARD=a;b'; do
+  printf 'TEST_CMD=make test\n%s\n' "$bad" > "$A/repos/rrepo.review"
+  mkagent "cfg-$((++cfgn))" gone 'x' src/c.py
+  err="$("$BIN" run 2>&1 >/dev/null || true)"; [[ "$err" == *"rrepo.review"* ]] || fail "bad config accepted: $bad"
+done
+printf 'TEST_CMD=make test\n' > "$A/repos/rrepo.review"
+pass "a guard without a command, a bad guard path or a bad timeout is a config error"
 
 # --- per-pass limit and dry run ------------------------------------------------------------------------
 rm -rf "$A/review" "$A/inbox/requests"/* "$A/inbox/results"/*; mkdir -p "$A/review"; echo 0 > "$A/review/since"; : > "$T/statuses"; rm -f "$A/state"/*.env

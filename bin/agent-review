@@ -23,6 +23,9 @@
 #      that is what CI builds and what lands. A repo with no origin is tested as the branch alone.
 #   6. run the repo's TEST_CMD on that tree in a throwaway container: no network, no credentials, nothing
 #      mounted but a scratch directory the branch is unpacked into (inside the container)
+#   6b. if the repo sets VERIFY_CMD, run it the same way once the tests pass (see below): `verify-failed` if it
+#      exits non-zero or times out. Exit 77 means "could not verify" (a tool or service the container lacks):
+#      the PR is still requested, and its body says what was not verified
 #   7. `tests-failed` if it exits non-zero or times out, but `error` (retried with backoff) if the log shows the tests could not
 #      run at all (no network for vcpkg, podman failing, image missing): that says nothing about the branch.
 #      Otherwise `pr-requested`: it submits a PR request
@@ -34,6 +37,10 @@
 #   TEST_CMD=ctest --test-dir build        run with `bash -c` in the unpacked branch (cwd = its root); one line
 #   TEST_TIMEOUT=1800                      seconds, at most 7200 (default 1800)
 #   CHECK_TEST_WEAKENING=0                 optional; 1 (the default) flags diffs that weaken tests, 0 turns that off
+#   VERIFY_CMD=scripts/verify.sh full      optional second stage, run after TEST_CMD passes, in a fresh container
+#   VERIFY_TIMEOUT=3600                    seconds, at most 7200 (default 3600)
+#   VERIFY_GUARD=scripts/verify.sh         optional, space-separated paths (a trailing / means a directory): a diff that
+#                                          touches one goes to `manual-review`, so an agent cannot edit the check that judges it
 # TEST_CMD is deliberately NOT read from the branch: the branch is what is being judged. It runs in the
 # repo's inbox image (IMAGE= in repos/<repo>.conf), so the toolchain must already be baked into that image.
 #
@@ -66,6 +73,7 @@ OUTCOME_MARKER='/agent-state/outcome'
 # `vcpkg install failed` means the image is stale, not that the agent's code is wrong.
 INFRA_RE='Could not resolve host|Temporary failure in name resolution|Network is unreachable|vcpkg install failed|Unable to find image|image not known|No space left on device'
 DEFAULT_TIMEOUT=1800
+DEFAULT_VERIFY_TIMEOUT=3600
 # weakening_reasons: which paths are tests, and what counts as a test case, an assertion and a skip marker.
 # Conditional skips (skipif, skipIf, skipUnless) are not counted: they are the normal way to say "needs a database".
 # Deliberately broad across languages (GoogleTest, Catch2, pytest/unittest, Jest/Mocha, JUnit, Rust, Go):
@@ -142,11 +150,13 @@ read_conf_image() {  # same rules as agent-inbox: only IMAGE=<value>
   echo "$image"
 }
 
-# Reads TEST_CMD, TEST_TIMEOUT and CHECK_TEST_WEAKENING from repos/<repo>.review. Sets CFG_CMD, CFG_TIMEOUT and CFG_WEAK; returns 1
+# Reads TEST_CMD, TEST_TIMEOUT, CHECK_TEST_WEAKENING, VERIFY_CMD, VERIFY_TIMEOUT and VERIFY_GUARD from repos/<repo>.review. Sets CFG_CMD,
+# CFG_TIMEOUT, CFG_WEAK, CFG_VCMD, CFG_VTIMEOUT and CFG_VGUARD; returns 1
 # (with CFG_ERR) if the file is missing or invalid. A missing file is "not opted in", not an error.
 read_review_conf() {
   local f="$REPOS/$1.review" line v
-  CFG_CMD="" CFG_TIMEOUT="$DEFAULT_TIMEOUT" CFG_ERR="" CFG_WEAK=1
+  CFG_CMD="" CFG_TIMEOUT="$DEFAULT_TIMEOUT" CFG_ERR="" CFG_WEAK=1 CFG_VCMD="" CFG_VTIMEOUT="$DEFAULT_VERIFY_TIMEOUT" CFG_VGUARD=""
+  local g
   [[ -f "$f" && ! -L "$f" ]] || return 1
   while IFS= read -r line || [[ -n "$line" ]]; do
     [[ -z "$line" || "$line" == \#* ]] && continue
@@ -159,11 +169,40 @@ read_review_conf() {
       CFG_TIMEOUT="$v"
     elif [[ "$line" =~ ^CHECK_TEST_WEAKENING=([01])$ ]]; then
       CFG_WEAK="${BASH_REMATCH[1]}"
+    elif [[ "$line" =~ ^VERIFY_CMD=(.+)$ ]]; then
+      CFG_VCMD="${BASH_REMATCH[1]}"
+      (( ${#CFG_VCMD} <= 1000 )) || { CFG_ERR="VERIFY_CMD is over 1000 characters"; return 1; }
+    elif [[ "$line" =~ ^VERIFY_TIMEOUT=([0-9]{1,5})$ ]]; then
+      v="${BASH_REMATCH[1]}"
+      (( v >= 1 && v <= MAX_TIMEOUT )) || { CFG_ERR="VERIFY_TIMEOUT must be 1 to $MAX_TIMEOUT"; return 1; }
+      CFG_VTIMEOUT="$v"
+    elif [[ "$line" =~ ^VERIFY_GUARD=(.*)$ ]]; then
+      CFG_VGUARD="${BASH_REMATCH[1]}"
+      (( ${#CFG_VGUARD} <= 500 )) || { CFG_ERR="VERIFY_GUARD is over 500 characters"; return 1; }
+      for g in $CFG_VGUARD; do
+        [[ "$g" =~ ^[A-Za-z0-9_][A-Za-z0-9_./-]*$ && "$g" != *..* ]] || { CFG_ERR="VERIFY_GUARD: bad path '${g:0:60}' (relative, no ..)"; return 1; }
+      done
     else
-      CFG_ERR="only TEST_CMD=, TEST_TIMEOUT= and CHECK_TEST_WEAKENING=0|1 are allowed (bad line: ${line:0:60})"; return 1
+      CFG_ERR="only TEST_CMD=, TEST_TIMEOUT=, CHECK_TEST_WEAKENING=0|1, VERIFY_CMD=, VERIFY_TIMEOUT= and VERIFY_GUARD= are allowed (bad line: ${line:0:60})"; return 1
     fi
   done < "$f"
   [[ -n "$CFG_CMD" ]] || { CFG_ERR="no TEST_CMD"; return 1; }
+  [[ -z "$CFG_VGUARD" || -n "$CFG_VCMD" ]] || { CFG_ERR="VERIFY_GUARD without VERIFY_CMD"; return 1; }
+}
+
+# Succeeds if <path> is one of the VERIFY_GUARD entries (exact file, or under a directory entry ending in /).
+guarded() {  # guarded <path>
+  local g
+  for g in $CFG_VGUARD; do
+    if [[ "$g" == */ ]]; then [[ "$1" == "$g"* ]] && return 0; else [[ "$1" == "$g" ]] && return 0; fi
+  done
+  return 1
+}
+
+# First FAIL or SKIP lines of a verify log, as plain printable text with no @ or backticks (the log is written by code
+# the agent controls). $2 is an ERE for how the line starts, for example FAIL or SKIP.
+verify_lines() {  # verify_lines <log> <start-ERE> <max lines>
+  grep -E "^($2)" "$1" 2>/dev/null | head -n "$3" | tr -d '@`' | tr -cd '[:print:]\n' | cut -c1-200 || true
 }
 
 # Reads MODE, REPO, BRANCH and BASE_SHA from state/<task>.env without sourcing it (the same checks as
@@ -304,6 +343,10 @@ write_pr_text() {  # write_pr_text <title-file> <body-file> <task> <head> <image
     printf 'Opened automatically by agent-review for agent `%s` after its tests passed. It is a draft: read the diff before merging.\n\n' "$task"
     printf 'Tests passed on `%s`%s in a network-less container (image `%s`): `%s`\n\n' "${head:0:12}" \
       "${TEST_BASE:+ merged into the default branch at \`$TEST_BASE\`}" "$image" "$(printf '%s' "$cmd" | tr -d '`')"
+    if [[ -n "${VERIFY_NOTE:-}" ]]; then
+      printf 'Verify `%s`: %s\n\n' "$(printf '%s' "$CFG_VCMD" | tr -d '`@')" "$VERIFY_NOTE"
+      [[ -z "${VERIFY_DETAIL:-}" ]] || printf '```\n%s\n```\n\n' "$VERIFY_DETAIL"
+    fi
     printf 'Commits:\n```\n'
     LC_ALL=C git -C "$ST_REPO" log --reverse --format='%h %s' "$ST_BASE_SHA..$head" | head -n 20 | tr -d '@`' | tr -cd '[:print:]\n' | cut -c1-200 || true
     printf '```\n\nDiffstat:\n```\n'
@@ -416,12 +459,18 @@ review_one() {
   n=0; [[ -n "$head" ]] && n="$(git -C "$ST_REPO" rev-list --count "$ST_BASE_SHA..$head" 2>/dev/null || echo 0)"
   if (( n == 0 )); then record "$task" no-commits "$stamp" "" "finished with no commits on $ST_BRANCH (agent diff exited $rc)"; return 0; fi
 
-  bad=""
+  bad="" vbad=""
   while IFS= read -r -d '' p; do
     if [[ "$p" =~ $PROTECTED_PATH_RE ]]; then bad+="$p "; fi
+    if [[ -n "$CFG_VGUARD" ]] && guarded "$p"; then vbad+="$p "; fi
   done < <(git -C "$ST_REPO" -c core.quotepath=off diff --no-renames --name-only -z "$ST_BASE_SHA" "$head")
   if [[ -n "$bad" ]]; then
     record "$task" manual-review "$stamp" "$head" "changes CI or review config (${bad% }); not run: read the diff, then: agent pr $task --draft"
+    return 0
+  fi
+
+  if [[ -n "$vbad" ]]; then
+    record "$task" manual-review "$stamp" "$head" "changes the verification the review relies on (${vbad% }); not run, no PR: read the diff, then: agent pr $task --draft"
     return 0
   fi
 
@@ -459,6 +508,27 @@ review_one() {
       record "$task" error "$stamp" "$head" "tests could not run, which says nothing about the branch: $INFRA_WHY. Fix the image or host (a vcpkg.json change needs the image rebuilt); retried after 30 minutes, then 1 h, 2 h, up to 6 h. log: $LOGS/$task.test.log"; return 0
     fi
     record "$task" tests-failed "$stamp" "$head" "tests exited $TEST_RC; log: $LOGS/$task.test.log"; return 0
+  fi
+
+  # The second stage: the repo's own end-to-end check, in a fresh container (so a build the tests left behind is
+  # not reused). Exit 77 = "could not verify": go on, but say so in the PR.
+  VERIFY_NOTE="" VERIFY_DETAIL=""
+  if [[ -n "$CFG_VCMD" ]]; then
+    TEST_RC=0
+    run_tests "$LOGS/$task.verify.log" "$task" "$image" "$CFG_VCMD" "$CFG_VTIMEOUT" "$TEST_SRC"
+    if (( TEST_RC == 0 )); then
+      VERIFY_NOTE="passed"
+    elif (( TEST_RC == 77 )); then
+      VERIFY_NOTE="NOT FULLY VERIFIED (exit 77: something the container lacks, so those checks did not run)"
+      VERIFY_DETAIL="$(verify_lines "$LOGS/$task.verify.log" 'SKIP' 6)"
+    elif (( TEST_RC == 124 || TEST_RC == 137 )); then
+      record "$task" verify-failed "$stamp" "$head" "verify timed out after ${CFG_VTIMEOUT}s; log: $LOGS/$task.verify.log"; return 0
+    elif infra_failure "$LOGS/$task.verify.log" "$TEST_RC"; then
+      record "$task" error "$stamp" "$head" "verify could not run, which says nothing about the branch: $INFRA_WHY. Retried with a growing delay. log: $LOGS/$task.verify.log"; return 0
+    else
+      out="$(verify_lines "$LOGS/$task.verify.log" 'FAIL' 1 | tr -d '\n')"
+      record "$task" verify-failed "$stamp" "$head" "verify exited $TEST_RC${out:+ ($out)}; log: $LOGS/$task.verify.log"; return 0
+    fi
   fi
 
   # The tests ran for a while. If someone else requested or opened the PR meanwhile, agent-inbox would refuse

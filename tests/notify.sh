@@ -123,6 +123,12 @@ grep -q '^review-failed|Agent did not finish: rv-f|' "$GOT" || fail "review inco
 grep -q '^review-failed|Agent gave no outcome: rv-g|' "$GOT" || fail "review no-outcome"
 [[ "$(n)" == 5 ]] || fail "pr-requested, no-commits and bad names must not notify: $(cat "$GOT")"
 pass "review verdicts: tests failed, needs review and errors notify; pr-requested and no-commits do not"
+echo '2026-11-27 12:01:00 rv-v verify-failed: verify exited 1 (FAIL asan); log: /x/rv-v.verify.log' >> "$A/review/log"
+: > "$GOT"; once
+grep -q '^review-failed|Verify failed: rv-v|verify exited 1' "$GOT" || fail "review verify-failed: $(cat "$GOT")"
+[[ "$(n)" == 1 ]] || fail "only the new verdict should notify: $(cat "$GOT")"
+pass "a verify-failed verdict notifies"
+
 
 # --- stuck agents ------------------------------------------------------------------------------
 mkagent s1; echo "working 1" > "$A/state/s1.d/status"
